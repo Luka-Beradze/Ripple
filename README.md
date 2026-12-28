@@ -1,8 +1,8 @@
-# Ripple Login 0.6.0
+# Ripple Login 0.7.0
 
 A separate, experimental Windows x64 edition for Signal accounts created without a phone number. It keeps the Rust desktop interface and uses signal-cli 0.14.11 for the Signal connection. It does not change your original Ripple installation, your phone number or your Signal account settings.
 
-## Upgrade from 0.3, 0.4 or 0.5
+## Upgrade from 0.3 through 0.6
 
 Close the previous window and extract this version to a separate folder. Run ripple-login.exe and choose Connect Signal Login. Both releases use the same account and runtime folder. Leave that folder in place. Old sessions did not save a chat history, so closing the old app clears its visible messages. If a QR appears unexpectedly, check your linked devices before creating another link.
 
@@ -24,7 +24,7 @@ New messages with a known timer disappear from the local view. Outgoing timers s
 
 ## Controls
 
-- Image opens a file picker for PNG, JPEG, WebP and GIF. Choose one file up to 16 MiB. The filename appears above the message field. Add a caption if desired, then click Send. Click × to remove it. The original file contents including any embedded metadata are sent. Ripple shows an attachment label, without inline playback or image previews.
+- Image opens a file picker for PNG, JPEG, WebP and GIF. Choose one file up to 16 MiB. The filename appears above the message field. Add a caption if desired, then click Send. Click × to remove it. The original file contents including any embedded metadata are sent. New sent and received JPEG, PNG and GIF messages show inline thumbnails up to 320 × 224. GIFs show one frame. WebP support depends on the Windows decoder. Videos and unsupported formats still use Save as. Only the first eight supported images per message are requested. View-once content stays hidden. Previous sessions are not reloaded.
 - Tenor opens the Tenor website after confirmation. Save a GIF and use Image to attach it. Alternatively paste a direct https://media.tenor.com/.../file.gif URL into the message field, then press Enter. A regular Tenor page link is different from the GIF address. The download happens on Send and goes directly to Tenor. Google discontinued third-party Tenor API access. There is no embedded search.
 - Emoji opens a picker. Click an emoji to insert it or use Windows key + period. Dismiss the picker by clicking outside it.
 - Choose a conversation and click Settings. Save a nickname for this computer or clear it and save to revert. Nicknames use Windows DPAPI and are scoped to this account. The offline demo keeps them in memory only.
