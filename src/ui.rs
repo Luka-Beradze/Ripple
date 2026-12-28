@@ -591,6 +591,9 @@ unsafe fn bubble_menu(hwnd: HWND, x: i32, y: i32) {
     InvalidateRect(hwnd, null(), 0);
 }
 
+fn image_height(meta: &Meta) -> i32 {
+    meta.images.iter().map(|p| p.height + 8).sum()
+}
 unsafe fn paint(dc: HDC, a: &App, w: i32, h: i32) {
     BUBBLES.with_borrow_mut(|v| v.clear());
     SetBkMode(dc, TRANSPARENT as i32);
@@ -685,7 +688,7 @@ unsafe fn paint(dc: HDC, a: &App, w: i32, h: i32) {
         let mut bottom = h - inset - 12 + a.scroll as i32;
         let f = font(17);
         let old = SelectObject(dc, f);
-        for (s, mine, expiry, _, key) in c.lines.iter().rev() {
+        for (s, mine, expiry, meta, key) in c.lines.iter().rev() {
             let t = if let Some(e) = expiry {
                 wide(&format!("⏱ {}  ·  {}", duration(Some(e.seconds)), s))
             } else {
@@ -695,8 +698,12 @@ unsafe fn paint(dc: HDC, a: &App, w: i32, h: i32) {
             let mut r = rect(0, 0, max, 0);
             let flags = DT_NOPREFIX | DT_WORDBREAK | DT_EDITCONTROL;
             DrawTextW(dc, t.as_ptr(), -1, &mut r, flags | DT_CALCRECT);
-            let width = r.right.min(max) + 32;
-            let height = r.bottom + 24;
+            let width = r
+                .right
+                .min(max)
+                .max(meta.images.iter().map(|p| p.width).max().unwrap_or(0))
+                + 32;
+            let height = r.bottom + 24 + image_height(meta);
             let x = if *mine { w - 24 - width } else { LEFT + 24 };
             bottom -= height;
             if bottom >= h - inset {
@@ -713,12 +720,43 @@ unsafe fn paint(dc: HDC, a: &App, w: i32, h: i32) {
                 if *mine { BLUE } else { PANEL },
                 24,
             );
+            let mut y = bottom + 12;
+            for pic in &meta.images {
+                let info = BITMAPINFO {
+                    bmiHeader: BITMAPINFOHEADER {
+                        biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                        biWidth: pic.width,
+                        biHeight: -pic.height,
+                        biPlanes: 1,
+                        biBitCount: 32,
+                        biCompression: BI_RGB,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                };
+                StretchDIBits(
+                    dc,
+                    x + 16,
+                    y,
+                    pic.width,
+                    pic.height,
+                    0,
+                    0,
+                    pic.width,
+                    pic.height,
+                    pic.pixels.as_ptr().cast(),
+                    &info,
+                    DIB_RGB_COLORS,
+                    SRCCOPY,
+                );
+                y += pic.height + 8;
+            }
             SetTextColor(dc, WHITE);
             DrawTextW(
                 dc,
                 t.as_ptr(),
                 -1,
-                &mut rect(x + 16, bottom + 11, width - 30, height - 18),
+                &mut rect(x + 16, y, width - 30, r.bottom + 5),
                 flags,
             );
             bottom -= 10;
@@ -939,7 +977,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: usize, lp: isize) -> is
                         let f = font(17);
                         let old = SelectObject(dc, f);
                         let mut height = 0;
-                        for (s, _, _, _, _) in &chat.lines {
+                        for (s, _, _, meta, _) in &chat.lines {
                             let mut r = rect(0, 0, (w - LEFT - 94).min(540), 0);
                             DrawTextW(
                                 dc,
@@ -948,7 +986,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: usize, lp: isize) -> is
                                 &mut r,
                                 DT_NOPREFIX | DT_WORDBREAK | DT_EDITCONTROL | DT_CALCRECT,
                             );
-                            height += r.bottom + 34;
+                            height += r.bottom + 34 + image_height(meta);
                         }
                         SelectObject(dc, old);
                         DeleteObject(f);
@@ -1043,7 +1081,7 @@ pub fn run() {
         let hwnd = CreateWindowExW(
             0,
             cls,
-            w!("Ripple  •  Signal Login 0.6"),
+            w!("Ripple  •  Signal Login 0.7"),
             WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
@@ -1117,6 +1155,23 @@ pub fn run() {
             let previous = SelectObject(mem, bmp);
             STATE.with_borrow(|a| paint(mem, a, 1000, 690));
             assert_eq!(GetPixel(mem, 6, 6), SIDE);
+            let red = media::preview("R0lGODlhAQABAIAAAP8AAP8AACwAAAAAAQABAAACAUwAOw==").unwrap();
+            assert_eq!(red.pixels[0] & 0xffffff, 0xff0000);
+            STATE.with_borrow_mut(|a| {
+                a.event(Event::Timed(
+                    "echo".into(),
+                    "test".into(),
+                    false,
+                    0,
+                    Meta {
+                        images: vec![red],
+                        ..Default::default()
+                    },
+                ))
+            });
+            STATE.with_borrow(|a| paint(mem, a, 1000, 690));
+            let r = BUBBLES.with_borrow(|b| b[0].0);
+            assert_eq!(GetPixel(mem, r.left + 16, r.top + 12), rgb(0xff0000));
             let mut link = App::default();
             link.event(Event::Qr("local-test-data".into()));
             paint(mem, &link, 1000, 690);

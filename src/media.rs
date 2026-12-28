@@ -104,3 +104,97 @@ fn tenor_and_image_types() {
     assert!(encode(b"GIF89a").unwrap().starts_with("data:image/gif;"));
     assert!(encode(b"<html>").is_err());
 }
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Preview {
+    pub width: i32,
+    pub height: i32,
+    pub pixels: std::sync::Arc<Vec<u32>>,
+}
+pub fn preview(raw: &str) -> Option<Preview> {
+    if raw.len() > 32 * 1024 * 1024 {
+        return None;
+    }
+    let bytes = STANDARD.decode(raw).ok()?;
+    if !(bytes.starts_with(b"\xff\xd8\xff")
+        || bytes.starts_with(b"\x89PNG\r\n\x1a\n")
+        || gif(&bytes)
+        || bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP"))
+    {
+        return None;
+    }
+    use std::{ffi::c_void, ptr::null_mut};
+    use windows_sys::Win32::{Graphics::GdiPlus::*, UI::Shell::SHCreateMemStream};
+    // Decode into a bounded, top-down BGRA buffer. No GDI objects cross threads.
+    unsafe {
+        let mut token = 0;
+        let startup = GdiplusStartupInput {
+            GdiplusVersion: 1,
+            ..Default::default()
+        };
+        if GdiplusStartup(&mut token, &startup, null_mut()) != 0 {
+            return None;
+        }
+        let stream = SHCreateMemStream(bytes.as_ptr(), bytes.len() as u32);
+        let mut src = null_mut();
+        let mut dst = null_mut();
+        let mut g = null_mut();
+        let mut buf = Vec::<u32>::new();
+        let dims = (|| {
+            if stream.is_null() || GdipLoadImageFromStream(stream, &mut src) != 0 {
+                return None;
+            }
+            let (mut w, mut h) = (0, 0);
+            if GdipGetImageWidth(src, &mut w) != 0
+                || GdipGetImageHeight(src, &mut h) != 0
+                || w == 0
+                || h == 0
+                || u64::from(w) * u64::from(h) > 48_000_000
+            {
+                return None;
+            }
+            let scale = (320.0 / w as f64).min(224.0 / h as f64).min(1.0);
+            let width = ((w as f64 * scale).round() as i32).max(1);
+            let height = ((h as f64 * scale).round() as i32).max(1);
+            buf.resize((width * height) as usize, 0xff202a38);
+            if GdipCreateBitmapFromScan0(
+                width,
+                height,
+                width * 4,
+                0x26200a,
+                buf.as_mut_ptr().cast(),
+                &mut dst,
+            ) != 0
+                || GdipGetImageGraphicsContext(dst.cast(), &mut g) != 0
+            {
+                return None;
+            }
+            GdipSetInterpolationMode(g, InterpolationModeHighQualityBicubic);
+            if GdipDrawImageRectI(g, src, 0, 0, width, height) != 0 {
+                return None;
+            }
+            Some((width, height))
+        })();
+        if !g.is_null() {
+            GdipDeleteGraphics(g);
+        }
+        if !dst.is_null() {
+            GdipDisposeImage(dst.cast());
+        }
+        if !src.is_null() {
+            GdipDisposeImage(src);
+        }
+        if !stream.is_null() {
+            let table = *(stream as *const *const *const c_void);
+            let release: unsafe extern "system" fn(*mut c_void) -> u32 =
+                std::mem::transmute(*table.add(2));
+            release(stream);
+        }
+        GdiplusShutdown(token);
+        dims.map(|(width, height)| Preview {
+            width,
+            height,
+            pixels: buf.into(),
+        })
+    }
+}

@@ -153,6 +153,8 @@ fn incoming(v: &Value) -> Option<Event> {
 #[derive(Default)]
 struct Session {
     me: String,
+    previews: HashMap<u64, (String, u64, String)>,
+    sent_pics: HashMap<u64, crate::media::Preview>,
     sends: HashMap<u64, (String, String)>,
     count: u64,
     linked: bool,
@@ -175,6 +177,26 @@ impl Session {
                     && *seconds > 0
                 {
                     tx.send(Event::Timer(peer.clone(), *seconds)).ok();
+                }
+                if let Event::Timed(peer, _, mine, _, meta) = &e {
+                    let sender = if *mine { &self.me } else { peer };
+                    for file in meta
+                        .files
+                        .iter()
+                        .filter(|f| matches!(f.ext, "png" | "jpg" | "gif" | "webp"))
+                        .take(8)
+                    {
+                        self.count += 1;
+                        let key = 10 + self.count;
+                        rpc(
+                            out,
+                            key,
+                            "getAttachment",
+                            json!({"account":self.me,"recipient":sender,"id":file.id}),
+                        )?;
+                        self.previews
+                            .insert(key, (peer.clone(), meta.stamp, file.id.clone()));
+                    }
                 }
                 tx.send(e).ok();
             }
@@ -280,6 +302,15 @@ impl Session {
                 ))
                 .ok();
             }
+            _ if self.previews.contains_key(&id) => {
+                let (peer, stamp, file) = self.previews.remove(&id).unwrap();
+                let pic = value["data"]
+                    .as_str()
+                    .or(value.as_str())
+                    .or(value["base64"].as_str())
+                    .and_then(crate::media::preview);
+                tx.send(Event::Preview(peer, stamp, file, pic)).ok();
+            }
             _ if self.downloads.contains_key(&id) => {
                 let path = self.downloads.remove(&id).unwrap();
                 let status = if error {
@@ -312,8 +343,14 @@ impl Session {
                         && value["results"].as_array().is_none_or(|a| {
                             !a.is_empty() && a.iter().all(|r| r["type"] == "SUCCESS")
                         });
+                    let pic = self.sent_pics.remove(&id);
                     tx.send(if ok {
-                        Event::Sent(peer, text, value["timestamp"].as_u64().unwrap_or_default())
+                        Event::Sent(
+                            peer,
+                            text,
+                            value["timestamp"].as_u64().unwrap_or_default(),
+                            pic,
+                        )
                     } else {
                         Event::Failed(peer, text)
                     })
@@ -368,7 +405,14 @@ impl Session {
             params["message"] = json!(text);
         }
         if let Some(m) = &media {
-            params["attachments"] = json!([m.data()?]);
+            let data = m.data()?;
+            if let Some(pic) = data
+                .split_once(',')
+                .and_then(|(_, raw)| crate::media::preview(raw))
+            {
+                self.sent_pics.insert(id, pic);
+            }
+            params["attachments"] = json!([data]);
         }
         if peer == self.me {
             params["noteToSelf"] = true.into()
@@ -695,4 +739,28 @@ fn save_as_unique_file() {
     assert!(save_file(&path, &json!("YQ==")).is_err());
     assert_eq!(std::fs::read(&path).unwrap(), b"abc");
     std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn incoming_image_to_chat() {
+    let mut app = crate::App::default();
+    let mut session = Session {
+        me: "me".into(),
+        ..Default::default()
+    };
+    let (tx, rx) = mpsc::channel();
+    let mut wire = vec![];
+    let incoming = json!({"method":"receive","params":{"envelope":{"sourceUuid":"alice","dataMessage":{"timestamp":123,"attachments":[{"contentType":"image/gif","id":"pic"}]}}}});
+    session.event(incoming, &tx, &mut wire).unwrap();
+    let req: Value = serde_json::from_slice(&wire).unwrap();
+    assert_eq!(req["method"], "getAttachment");
+    assert_eq!(req["params"]["recipient"], "alice");
+    let result = json!({"id":req["id"],"result":{"data":"R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw=="}});
+    session.event(result, &tx, &mut wire).unwrap();
+    for e in rx.try_iter() {
+        app.event(e)
+    }
+    assert_eq!(app.chats[0].lines[0].3.images.len(), 1);
+    app.event(Event::Removed("alice".into(), false, 123));
+    assert!(app.chats[0].lines.is_empty());
 }

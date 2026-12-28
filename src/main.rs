@@ -15,6 +15,7 @@ struct Attachment {
 #[derive(Clone, Debug, PartialEq, Default)]
 struct Meta {
     stamp: u64,
+    images: Vec<media::Preview>,
     files: Vec<Attachment>,
 }
 type Line = (String, bool, Option<Expiry>, Meta, u64);
@@ -46,7 +47,8 @@ enum Event {
     Failed(String, String),
     Timer(String, u32),
     Timed(String, String, bool, u32, Meta),
-    Sent(String, String, u64),
+    Sent(String, String, u64, Option<media::Preview>),
+    Preview(String, u64, String, Option<media::Preview>),
     Removed(String, bool, u64),
     Notice(String),
     Stopped(String),
@@ -260,7 +262,20 @@ impl App {
                         .retain(|line| line.1 != mine || line.3.stamp != stamp);
                 }
             }
-            Event::Sent(id, body, stamp) => {
+            Event::Preview(id, stamp, file, image) => {
+                if let Some(line) = self.chats.iter_mut().find(|c| c.id == id).and_then(|c| {
+                    c.lines
+                        .iter_mut()
+                        .find(|l| l.3.stamp == stamp && l.3.files.iter().any(|f| f.id == file))
+                }) {
+                    if let Some(img) = image {
+                        line.3.images.push(img)
+                    } else {
+                        self.status = "Preview unavailable".into()
+                    }
+                }
+            }
+            Event::Sent(id, body, stamp, image) => {
                 let i = self.index(&id);
                 self.event(Event::Timed(
                     id,
@@ -269,6 +284,7 @@ impl App {
                     self.chats[i].timer.unwrap_or_default(),
                     Meta {
                         stamp,
+                        images: image.into_iter().collect(),
                         ..Default::default()
                     },
                 ))
@@ -330,9 +346,24 @@ impl App {
         let media = self.chats[self.sel].attachment.clone();
         if self.demo {
             let text = describe(&text, media.as_ref());
-            self.event(Event::Text(id.clone(), text.clone(), true));
+            let pic = media
+                .as_ref()
+                .filter(|m| !matches!(m, Media::Tenor(_)))
+                .and_then(|m| m.data().ok())
+                .and_then(|d| media::preview(d.split_once(',')?.1));
+            self.event(Event::Sent(id.clone(), text.clone(), 0, pic.clone()));
             if id == "echo" {
-                self.event(Event::Text(id, text, false));
+                let secs = self.chats[self.sel].timer.unwrap_or_default();
+                self.event(Event::Timed(
+                    id,
+                    text,
+                    false,
+                    secs,
+                    Meta {
+                        images: pic.into_iter().collect(),
+                        ..Default::default()
+                    },
+                ));
             }
         } else {
             if self
