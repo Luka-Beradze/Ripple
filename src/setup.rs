@@ -180,13 +180,7 @@ pub fn command(tx: &Sender<Event>) -> R<Command> {
             "-cp",
         ])
         .arg(cli.join("lib/*"))
-        .args([
-            "org.asamk.signal.Main",
-            "--data-dir",
-            "account",
-            "jsonRpc",
-            "--ignore-attachments",
-        ]);
+        .args(["org.asamk.signal.Main", "--data-dir", "account", "jsonRpc"]);
     Ok(c)
 }
 #[test]

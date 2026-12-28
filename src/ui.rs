@@ -451,7 +451,148 @@ unsafe fn action(hwnd: HWND, edit: HWND, w: i32, h: i32, x: i32, y: i32) -> bool
     true
 }
 
+thread_local! {static BUBBLES:RefCell<Vec<(RECT,u64)>>=const{RefCell::new(Vec::new())};}
+unsafe fn destination(hwnd: HWND, ext: &str) -> Option<std::path::PathBuf> {
+    use windows_sys::Win32::UI::Controls::Dialogs::*;
+    let mut buffer = wide(&format!(
+        "Ripple-{}.{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()?
+            .as_millis(),
+        ext
+    ));
+    buffer.resize(32768, 0);
+    let suffix = wide(ext);
+    let filter = wide(&format!("{} media\0*.{}\0", ext.to_uppercase(), ext));
+    let mut dialog = OPENFILENAMEW {
+        lStructSize: size_of::<OPENFILENAMEW>() as u32,
+        hwndOwner: hwnd,
+        lpstrFile: buffer.as_mut_ptr(),
+        nMaxFile: 32768,
+        lpstrDefExt: suffix.as_ptr(),
+        lpstrFilter: filter.as_ptr(),
+        lpstrTitle: w!("Save media with a new filename"),
+        Flags: OFN_NOCHANGEDIR | OFN_PATHMUSTEXIST | OFN_EXPLORER,
+        ..Default::default()
+    };
+    if GetSaveFileNameW(&mut dialog) == 0 {
+        return None;
+    }
+    let mut path = std::path::PathBuf::from(String::from_utf16_lossy(
+        &buffer[..buffer.iter().position(|v| *v == 0)?],
+    ));
+    path.set_extension(ext);
+    Some(path)
+}
+unsafe fn bubble_menu(hwnd: HWND, x: i32, y: i32) {
+    let Some(key) = BUBBLES.with_borrow(|b| {
+        b.iter()
+            .find(|(r, _)| x >= r.left && x < r.right && y >= r.top && y < r.bottom)
+            .map(|e| e.1)
+    }) else {
+        return;
+    };
+    let Some((peer, mine, meta)) = STATE.with_borrow(|a| {
+        if !active(a) || a.settings || a.emoji {
+            return None;
+        }
+        let c = &a.chats[a.sel];
+        let l = c.lines.iter().find(|l| l.4 == key)?;
+        Some((c.id.clone(), l.1, l.3.clone()))
+    }) else {
+        return;
+    };
+    let menu = CreatePopupMenu();
+    if menu.is_null() {
+        return;
+    }
+    for (i, f) in meta.files.iter().enumerate() {
+        AppendMenuW(
+            menu,
+            MF_STRING,
+            i + 10,
+            wide(&format!("Save {} #{} as…", f.ext.to_uppercase(), i + 1)).as_ptr(),
+        );
+    }
+    AppendMenuW(menu, MF_STRING, 1, w!("Delete from Ripple"));
+    if mine && recent(meta.stamp) {
+        AppendMenuW(menu, MF_STRING, 2, w!("Delete for everyone…"));
+    }
+    let mut pt = POINT { x, y };
+    ClientToScreen(hwnd, &mut pt);
+    let pick = TrackPopupMenu(
+        menu,
+        TPM_RETURNCMD | TPM_NONOTIFY,
+        pt.x,
+        pt.y,
+        0,
+        hwnd,
+        null(),
+    );
+    DestroyMenu(menu);
+    let action = match pick {
+        1 => None,
+        2 if mine && recent(meta.stamp) => {
+            if MessageBoxW(
+                hwnd,
+                w!(
+                    "Ask Signal to delete this message for everyone? Other devices may retain copies."
+                ),
+                w!("Unsend message"),
+                MB_YESNO | MB_DEFBUTTON2 | MB_ICONQUESTION,
+            ) != IDYES
+            {
+                return;
+            }
+            Some(Out::Unsend(peer.clone(), meta.stamp))
+        }
+        n if n >= 10 => {
+            let Some(file) = meta.files.get(n as usize - 10) else {
+                return;
+            };
+            let Some(path) = destination(hwnd, file.ext) else {
+                return;
+            };
+            let sender = if mine {
+                STATE.with_borrow(|a| a.me.clone())
+            } else {
+                peer.clone()
+            };
+            Some(Out::Save(sender, file.clone(), path))
+        }
+        _ => return,
+    };
+    STATE.with_borrow_mut(|a| {
+        if !active(a) {
+            return;
+        }
+        let c = &mut a.chats[a.sel];
+        if c.id != peer || !c.lines.iter().any(|l| l.4 == key) {
+            return;
+        }
+        if let Some(op) = action {
+            a.status = if a.tx.as_ref().is_some_and(|tx| tx.try_send(op).is_ok()) {
+                if pick == 2 {
+                    "Requesting unsend…"
+                } else {
+                    "Saving media…"
+                }
+            } else {
+                "Service unavailable"
+            }
+            .into();
+        } else {
+            c.lines.retain(|l| l.4 != key);
+            a.scroll = 0;
+            a.status = "Removed locally".into();
+        }
+    });
+    InvalidateRect(hwnd, null(), 0);
+}
+
 unsafe fn paint(dc: HDC, a: &App, w: i32, h: i32) {
+    BUBBLES.with_borrow_mut(|v| v.clear());
     SetBkMode(dc, TRANSPARENT as i32);
     fill(dc, rect(0, 0, w, h), BG, 0);
     fill(dc, rect(0, 0, LEFT, h), SIDE, 0);
@@ -528,7 +669,11 @@ unsafe fn paint(dc: HDC, a: &App, w: i32, h: i32) {
         label(
             dc,
             rect(LEFT + 26, 44, w - LEFT - 328, 20),
-            if a.demo { "Local conversation" } else { &c.id },
+            if a.demo {
+                "Right-click a message for options"
+            } else {
+                &c.id
+            },
             14,
             MUTED,
             0,
@@ -540,7 +685,7 @@ unsafe fn paint(dc: HDC, a: &App, w: i32, h: i32) {
         let mut bottom = h - inset - 12 + a.scroll as i32;
         let f = font(17);
         let old = SelectObject(dc, f);
-        for (s, mine, expiry) in c.lines.iter().rev() {
+        for (s, mine, expiry, _, key) in c.lines.iter().rev() {
             let t = if let Some(e) = expiry {
                 wide(&format!("⏱ {}  ·  {}", duration(Some(e.seconds)), s))
             } else {
@@ -558,6 +703,10 @@ unsafe fn paint(dc: HDC, a: &App, w: i32, h: i32) {
                 bottom -= 10;
                 continue;
             }
+            let mut hit = rect(x, bottom, width, height);
+            hit.top = hit.top.max(80);
+            hit.bottom = hit.bottom.min(h - inset);
+            BUBBLES.with_borrow_mut(|b| b.push((hit, *key)));
             fill(
                 dc,
                 rect(x, bottom, width, height),
@@ -790,7 +939,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: usize, lp: isize) -> is
                         let f = font(17);
                         let old = SelectObject(dc, f);
                         let mut height = 0;
-                        for (s, _, _) in &chat.lines {
+                        for (s, _, _, _, _) in &chat.lines {
                             let mut r = rect(0, 0, (w - LEFT - 94).min(540), 0);
                             DrawTextW(
                                 dc,
@@ -811,6 +960,9 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: usize, lp: isize) -> is
                 }
             });
             InvalidateRect(hwnd, null(), 0);
+        }
+        WM_RBUTTONUP => {
+            bubble_menu(hwnd, lp as i16 as i32, (lp >> 16) as i16 as i32);
         }
         WM_LBUTTONUP => {
             let x = lp as i16 as i32;
@@ -891,7 +1043,7 @@ pub fn run() {
         let hwnd = CreateWindowExW(
             0,
             cls,
-            w!("Ripple  •  Signal Login 0.5"),
+            w!("Ripple  •  Signal Login 0.6"),
             WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
             CW_USEDEFAULT,
             CW_USEDEFAULT,

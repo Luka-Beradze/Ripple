@@ -7,7 +7,27 @@ use media::Media;
 mod signal;
 mod ui;
 use std::sync::mpsc;
+#[derive(Clone, Debug, PartialEq)]
+struct Attachment {
+    id: String,
+    ext: &'static str,
+}
+#[derive(Clone, Debug, PartialEq, Default)]
+struct Meta {
+    stamp: u64,
+    files: Vec<Attachment>,
+}
+type Line = (String, bool, Option<Expiry>, Meta, u64);
+fn recent(stamp: u64) -> bool {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64;
+    stamp != 0 && stamp <= now && now - stamp < 86_400_000
+}
 enum Out {
+    Unsend(String, u64),
+    Save(String, Attachment, std::path::PathBuf),
     Message(String, String, Option<Media>),
     Sync,
     Timer(String, u32),
@@ -25,7 +45,9 @@ enum Event {
     Text(String, String, bool),
     Failed(String, String),
     Timer(String, u32),
-    Timed(String, String, bool, u32),
+    Timed(String, String, bool, u32, Meta),
+    Sent(String, String, u64),
+    Removed(String, bool, u64),
     Notice(String),
     Stopped(String),
 }
@@ -39,7 +61,7 @@ struct Expiry {
 struct Chat {
     id: String,
     name: String,
-    lines: Vec<(String, bool, Option<Expiry>)>,
+    lines: Vec<Line>,
     timer: Option<u32>,
     draft: String,
     attachment: Option<Media>,
@@ -47,6 +69,7 @@ struct Chat {
 }
 struct App {
     chats: Vec<Chat>,
+    serial: u64,
     emoji: bool,
     settings: bool,
     me: String,
@@ -67,6 +90,7 @@ impl Default for App {
     fn default() -> Self {
         Self {
             chats: vec![],
+            serial: 0,
             emoji: false,
             settings: false,
             me: String::new(),
@@ -172,7 +196,7 @@ impl App {
     fn expire(&mut self, now: Instant, viewing: bool) -> bool {
         let mut dirty = false;
         for (i, c) in self.chats.iter_mut().enumerate() {
-            c.lines.retain_mut(|(_, _, expiry)| {
+            c.lines.retain_mut(|(_, _, expiry, _, _)| {
                 let Some(e) = expiry else { return true };
                 if viewing && i == self.sel && !self.settings && e.start.is_none() {
                     e.start = Some(now)
@@ -226,9 +250,31 @@ impl App {
             Event::Text(id, body, mine) => {
                 let i = self.index(&id);
                 let seconds = self.chats[i].timer.unwrap_or_default();
-                self.event(Event::Timed(id, body, mine, seconds));
+                self.event(Event::Timed(id, body, mine, seconds, Meta::default()));
             }
-            Event::Timed(id, body, mine, seconds) => {
+            Event::Removed(id, mine, stamp) => {
+                if stamp > 0
+                    && let Some(c) = self.chats.iter_mut().find(|c| c.id == id)
+                {
+                    c.lines
+                        .retain(|line| line.1 != mine || line.3.stamp != stamp);
+                }
+            }
+            Event::Sent(id, body, stamp) => {
+                let i = self.index(&id);
+                self.event(Event::Timed(
+                    id,
+                    body,
+                    true,
+                    self.chats[i].timer.unwrap_or_default(),
+                    Meta {
+                        stamp,
+                        ..Default::default()
+                    },
+                ))
+            }
+            Event::Timed(id, body, mine, seconds, meta) => {
+                self.serial += 1;
                 let i = self.index(&id);
                 let c = &mut self.chats[i];
                 if c.lines.len() >= 200 {
@@ -238,7 +284,7 @@ impl App {
                     seconds,
                     start: mine.then(Instant::now),
                 });
-                c.lines.push((body, mine, expiry));
+                c.lines.push((body, mine, expiry, meta, self.serial));
                 if i != self.sel && !mine {
                     c.unread += 1
                 }
@@ -247,10 +293,15 @@ impl App {
                 }
             }
             Event::Failed(id, _body) => {
+                self.serial += 1;
                 let i = self.index(&id);
-                self.chats[i]
-                    .lines
-                    .push(("Send unconfirmed".to_owned(), true, None));
+                self.chats[i].lines.push((
+                    "Send unconfirmed".to_owned(),
+                    true,
+                    None,
+                    Meta::default(),
+                    self.serial,
+                ));
                 self.status = "Send unconfirmed".into();
             }
             Event::Notice(s) => self.status = s,
@@ -310,7 +361,7 @@ fn routing() {
     assert!(a.submit("hello".into()));
     assert_eq!(
         a.chats[0].lines.last().unwrap(),
-        &("hello".to_owned(), false, None)
+        &("hello".to_owned(), false, None, Meta::default(), 4)
     );
     a.event(Event::Text("notes".into(), "new".into(), false));
     assert_eq!(a.chats[1].unread, 1);
@@ -347,4 +398,24 @@ fn timer_only_affects_new_messages() {
     assert!(app.expire(now + Duration::from_secs(13), true));
     assert_eq!(app.chats[0].lines.len(), before + 2);
     assert!(!app.chats[0].lines.iter().any(|v| v.0 == "expires"));
+}
+#[test]
+fn deletion_scope() {
+    let mut a = App::default();
+    for (id, mine) in [("friend", true), ("friend", false), ("other", true)] {
+        a.event(Event::Timed(
+            id.into(),
+            "example".into(),
+            mine,
+            0,
+            Meta {
+                stamp: 123,
+                ..Default::default()
+            },
+        ));
+    }
+    a.event(Event::Removed("friend".into(), true, 123));
+    assert_eq!(a.chats[0].lines.len(), 1);
+    assert!(!a.chats[0].lines[0].1);
+    assert_eq!(a.chats[1].lines.len(), 1);
 }

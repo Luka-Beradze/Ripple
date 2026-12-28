@@ -91,17 +91,64 @@ fn incoming(v: &Value) -> Option<Event> {
     if msg["isExpirationUpdate"] == true {
         return Some(Event::Timer(id.into(), seconds));
     }
-    let text = if msg["viewOnce"] == true {
-        "Temporary message • open on phone"
-    } else {
-        msg["message"].as_str().or_else(|| {
-            msg["attachments"]
-                .as_array()
-                .filter(|a| !a.is_empty())
-                .map(|_| "Attachment • open on phone")
-        })?
+    if let Some(stamp) = msg["remoteDelete"]["targetTimestamp"].as_u64() {
+        return Some(Event::Removed(id.into(), mine, stamp));
+    }
+    let stamp = msg["timestamp"]
+        .as_u64()
+        .or_else(|| e["timestamp"].as_u64())
+        .unwrap_or_default();
+    let mut meta = crate::Meta {
+        stamp,
+        ..Default::default()
     };
-    Some(Event::Timed(id.into(), text.into(), mine, seconds))
+    let mut body = msg["message"].as_str().unwrap_or_default().to_string();
+    if msg["viewOnce"] == true {
+        body = "View once • open on phone".into();
+    } else if let Some(files) = msg["attachments"].as_array().filter(|a| !a.is_empty()) {
+        for file in files {
+            let Some(key) = file["id"].as_str().filter(|k| !k.is_empty()) else {
+                continue;
+            };
+            let ext = match file["contentType"].as_str().unwrap_or_default() {
+                "image/jpeg" => "jpg",
+                "image/png" => "png",
+                "image/webp" => "webp",
+                "image/gif" => "gif",
+                "image/heic" => "heic",
+                "image/avif" => "avif",
+                "video/mp4" => "mp4",
+                "video/webm" => "webm",
+                "video/quicktime" => "mov",
+                "video/x-matroska" => "mkv",
+                "video/3gpp" => "3gp",
+                _ => continue,
+            };
+            meta.files.push(crate::Attachment {
+                id: key.into(),
+                ext,
+            });
+        }
+        if !body.is_empty() {
+            body.push(char::from(10));
+        }
+        if meta.files.is_empty() {
+            body.push_str("Attachment • open on phone")
+        } else {
+            body.push_str(&format!(
+                "↓ {} • Right-click to save",
+                meta.files
+                    .iter()
+                    .map(|f| f.ext.to_uppercase())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        }
+    }
+    if body.is_empty() {
+        return None;
+    }
+    Some(Event::Timed(id.into(), body, mine, seconds, meta))
 }
 #[derive(Default)]
 struct Session {
@@ -109,6 +156,8 @@ struct Session {
     sends: HashMap<u64, (String, String)>,
     count: u64,
     linked: bool,
+    deletes: HashMap<u64, (String, u64)>,
+    downloads: HashMap<u64, std::path::PathBuf>,
     timers: HashMap<u64, (String, u32)>,
 }
 impl Session {
@@ -122,7 +171,7 @@ impl Session {
     fn event(&mut self, v: Value, tx: &Sender<Event>, out: &mut impl Write) -> R<()> {
         if v["method"] == "receive" {
             if let Some(e) = incoming(&v) {
-                if let Event::Timed(peer, _, _, seconds) = &e
+                if let Event::Timed(peer, _, _, seconds, _) = &e
                     && *seconds > 0
                 {
                     tx.send(Event::Timer(peer.clone(), *seconds)).ok();
@@ -212,6 +261,34 @@ impl Session {
                     tx.send(Event::Notice("Contacts unavailable".into())).ok();
                 }
             }
+            _ if self.deletes.contains_key(&id) => {
+                let (peer, stamp) = self.deletes.remove(&id).unwrap();
+                let ok = !error
+                    && value["results"]
+                        .as_array()
+                        .is_none_or(|a| !a.is_empty() && a.iter().all(|v| v["type"] == "SUCCESS"));
+                if ok {
+                    tx.send(Event::Removed(peer, true, stamp)).ok();
+                }
+                tx.send(Event::Notice(
+                    if ok {
+                        "Unsend requested"
+                    } else {
+                        "Unsend failed"
+                    }
+                    .into(),
+                ))
+                .ok();
+            }
+            _ if self.downloads.contains_key(&id) => {
+                let path = self.downloads.remove(&id).unwrap();
+                let status = if error {
+                    "Media unavailable"
+                } else {
+                    save_file(&path, value).unwrap_or_else(|e| e)
+                };
+                tx.send(Event::Notice(status.into())).ok();
+            }
             _ if self.timers.contains_key(&id) => {
                 let (peer, seconds) = self.timers.remove(&id).unwrap();
                 if !error {
@@ -236,7 +313,7 @@ impl Session {
                             !a.is_empty() && a.iter().all(|r| r["type"] == "SUCCESS")
                         });
                     tx.send(if ok {
-                        Event::Text(peer, text, true)
+                        Event::Sent(peer, text, value["timestamp"].as_u64().unwrap_or_default())
                     } else {
                         Event::Failed(peer, text)
                     })
@@ -249,6 +326,30 @@ impl Session {
     fn send(&mut self, msg: Out, out: &mut impl Write) -> R<()> {
         self.count += 1;
         let id = 10 + self.count;
+        if let Out::Unsend(peer, stamp) = msg {
+            if !crate::recent(stamp) {
+                return Err("Unsend window expired");
+            }
+            let mut params = json!({"account":self.me,"targetTimestamp":stamp});
+            if peer == self.me {
+                params["noteToSelf"] = true.into()
+            } else {
+                params["recipient"] = json!([peer])
+            }
+            rpc(out, id, "remoteDelete", params)?;
+            self.deletes.insert(id, (peer, stamp));
+            return Ok(());
+        }
+        if let Out::Save(sender, file, path) = msg {
+            rpc(
+                out,
+                id,
+                "getAttachment",
+                json!({"account":self.me,"recipient":sender,"id":file.id}),
+            )?;
+            self.downloads.insert(id, path);
+            return Ok(());
+        }
         if let Out::Timer(peer, seconds) = msg {
             rpc(
                 out,
@@ -406,7 +507,7 @@ mod tests {
         assert_eq!(s.me, "me");
         let item = json!({"params":{"envelope":{"sourceUuid":"other","sourceNumber":null,"dataMessage":{"message":"hi"}}}});
         assert!(
-            matches!(incoming(&item),Some(Event::Timed(id,body,false,0)) if id=="other"&&body=="hi")
+            matches!(incoming(&item),Some(Event::Timed(id,body,false,0,_)) if id=="other"&&body=="hi")
         );
     }
 }
@@ -487,4 +588,111 @@ fn timer_round_trip() {
     assert!(matches!(rx.recv().unwrap(),Event::Timer(id,60) if id=="friend"));
     let event = json!({"params":{"envelope":{"sourceUuid":"friend","dataMessage":{"isExpirationUpdate":true,"expiresInSeconds":0}}}});
     assert!(matches!(incoming(&event), Some(Event::Timer(_, 0))));
+}
+
+fn save_file(path: &std::path::Path, value: &Value) -> R<&'static str> {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    let raw = value
+        .as_str()
+        .or(value["data"].as_str())
+        .or(value["base64"].as_str())
+        .ok_or("No attachment data")?;
+    let data = STANDARD.decode(raw).map_err(|_| "Invalid attachment")?;
+    if data.is_empty() {
+        return Err("Empty attachment");
+    }
+    let mut file = std::fs::File::create_new(path).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::AlreadyExists {
+            "Choose a new filename"
+        } else {
+            "Cannot create file"
+        }
+    })?;
+    file.write_all(&data)
+        .and_then(|_| file.sync_all())
+        .map_err(|_| "Incomplete save")?;
+    Ok("Media saved")
+}
+
+#[test]
+fn media_and_view_once() {
+    let mut event = json!({"params":{"envelope":{"sourceUuid":"friend","dataMessage":{"timestamp":70,"message":"Trip","attachments":[{"contentType":"image/jpeg","id":"a"},{"contentType":"video/mp4","id":"b"}]}}}});
+    let Some(Event::Timed(_, text, false, _, meta)) = incoming(&event) else {
+        panic!()
+    };
+    assert!(text.contains("Trip") && text.contains("MP4"));
+    assert_eq!(meta.files.len(), 2);
+    let mut session = Session {
+        me: "me".into(),
+        ..Default::default()
+    };
+    let mut out = Vec::new();
+    session
+        .send(
+            Out::Save("friend".into(), meta.files[1].clone(), "sample.mp4".into()),
+            &mut out,
+        )
+        .unwrap();
+    let req: Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(req["method"], "getAttachment");
+    assert_eq!(
+        req["params"],
+        json!({"id":"b","recipient":"friend","account":"me"})
+    );
+    event["params"]["envelope"]["dataMessage"]["viewOnce"] = true.into();
+    assert!(matches!(incoming(&event),Some(Event::Timed(_,_,_,_,m)) if m.files.is_empty()));
+}
+#[test]
+fn unsend_ack_and_rejection() {
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    let mut s = Session {
+        me: "self".into(),
+        ..Default::default()
+    };
+    let (tx, rx) = mpsc::channel();
+    assert!(
+        s.send(
+            Out::Unsend("friend".into(), stamp - 86_400_001),
+            &mut vec![]
+        )
+        .is_err()
+    );
+    for ok in [false, true] {
+        let mut wire = vec![];
+        s.send(Out::Unsend("friend".into(), stamp), &mut wire)
+            .unwrap();
+        let r: Value = serde_json::from_slice(&wire).unwrap();
+        assert_eq!(r["method"], "remoteDelete");
+        assert_eq!(r["params"]["targetTimestamp"], stamp);
+        let reply = if ok {
+            json!({"id":r["id"],"result":{}})
+        } else {
+            json!({"id":r["id"],"error":{"code":-1}})
+        };
+        s.event(reply, &tx, &mut wire).unwrap();
+        assert_eq!(
+            rx.try_iter()
+                .any(|ev| matches!(ev,Event::Removed(_,true,t) if t==stamp)),
+            ok
+        );
+    }
+}
+#[test]
+fn save_as_unique_file() {
+    let path = std::env::temp_dir().join(format!(
+        "ripple-save-{}-{}.mp4",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    assert!(save_file(&path, &json!("%%%")).is_err());
+    save_file(&path, &json!("YWJj")).unwrap();
+    assert!(save_file(&path, &json!("YQ==")).is_err());
+    assert_eq!(std::fs::read(&path).unwrap(), b"abc");
+    std::fs::remove_file(path).unwrap();
 }
