@@ -1,10 +1,18 @@
-# Ripple Login 0.7.0
+# Ripple Login 0.8.0
 
 A separate, experimental Windows x64 edition for Signal accounts created without a phone number. It keeps the Rust desktop interface and uses signal-cli 0.14.11 for the Signal connection. It does not change your original Ripple installation, your phone number or your Signal account settings.
 
-## Upgrade from 0.3 through 0.6
+## Conversations and appearance
 
-Close the previous window and extract this version to a separate folder. Run ripple-login.exe and choose Connect Signal Login. Both releases use the same account and runtime folder. Leave that folder in place. Old sessions did not save a chat history, so closing the old app clears its visible messages. If a QR appears unexpectedly, check your linked devices before creating another link.
+Choose **+ New** and enter a full Signal username such as alex.42 or a phone number with a country code. Open chat checks Signal for that exact address. Opening a chat sends no message. Ripple remembers added contacts locally with your encrypted nicknames. Phone number discovery depends on the other person's Signal settings.
+
+Use **Ctrl+F** to filter conversations by name, nickname, ID or loaded message text. Search runs locally and skips disappearing messages. Enter opens the first visible result. Escape clears the filter.
+
+Go to **Settings → Appearance** to pick Night, Day, Forest or Plum, change individual colors or reset defaults. Zoom ranges from 80% to 150% and adapts to available window space. Use Ctrl+plus, Ctrl+minus or Ctrl+0. Appearance preferences are saved on this PC.
+
+## Upgrade from 0.3 through 0.7
+
+Close the previous window. Run Ripple-0.8.0.exe directly or extract the ZIP and run ripple-login.exe and choose Connect Signal Login. Both releases use the same account and runtime folder. Leave that folder in place. Old sessions did not save a chat history, so closing the old app clears its visible messages. If a QR appears unexpectedly, check your linked devices before creating another link.
 
 ## Right-click a message
 
