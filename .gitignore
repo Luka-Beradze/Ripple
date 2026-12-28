@@ -1,0 +1,11 @@
+/target
+/account/
+/RippleLogin/
+/java25/
+/signal-cli-*/
+*.dpapi
+*.bin
+*.db*
+*.exe
+*.zip
+.env*
