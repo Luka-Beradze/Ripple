@@ -16,13 +16,284 @@ use windows_sys::{
 const fn rgb(hex: u32) -> u32 {
     (hex & 255) << 16 | (hex & 0xff00) | (hex >> 16)
 }
-const BG: u32 = rgb(0x10151f);
-const SIDE: u32 = rgb(0x171e2b);
-const PANEL: u32 = rgb(0x242f41);
-const BLUE: u32 = rgb(0x3968e6);
-const WHITE: u32 = rgb(0xf2f6ff);
-const MUTED: u32 = rgb(0xa2b1c7);
-const MINT: u32 = rgb(0x65ddc2);
+const PRESETS: [[u32; 10]; 4] = [
+    [
+        0x0e1421, 0x141d2e, 0x213048, 0x4266dc, 0xf2f6ff, 0xa6b7cf, 0x50dcc0, 0x334fc0, 0x202d43,
+        0x1a273b,
+    ],
+    [
+        0xf7f8fc, 0xffffff, 0xe7edfa, 0x315dc4, 0x172340, 0x526480, 0x08796c, 0x315dc4, 0xe4ebf6,
+        0xeaf0fb,
+    ],
+    [
+        0x0d1919, 0x112423, 0x1b3935, 0x198571, 0xe4f9ef, 0xa5c9bc, 0x8be4ba, 0x126657, 0x1b3533,
+        0x192f2e,
+    ],
+    [
+        0x1a1425, 0x251c35, 0x392953, 0x9868ef, 0xf6efff, 0xc7b4db, 0xffb68b, 0x7445b2, 0x37284b,
+        0x30233e,
+    ],
+];
+const TITLES: [&str; 10] = [
+    "Background",
+    "Sidebar",
+    "Selection",
+    "Accent",
+    "Main text",
+    "Secondary text",
+    "Unread",
+    "Sent bubbles",
+    "Received bubbles",
+    "Composer",
+];
+#[derive(Clone, Copy)]
+struct Style {
+    zoom: i32,
+    colors: [u32; 10],
+}
+thread_local! {
+    static STYLE:std::cell::Cell<Style>=const{std::cell::Cell::new(Style{zoom:100,colors:PRESETS[0]})};
+    static SCALE:std::cell::Cell<i32>=const{std::cell::Cell::new(100)};
+    static EDIT_FONT:std::cell::Cell<HFONT>=const{std::cell::Cell::new(null_mut())};
+}
+fn style_path() -> Option<std::path::PathBuf> {
+    Some(
+        std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA")?)
+            .join("RippleLogin")
+            .join("appearance.json"),
+    )
+}
+fn load_style() {
+    if cfg!(test) {
+        return;
+    }
+    if let Some(path) = style_path()
+        && let Ok(bytes) = std::fs::read(path)
+        && let Ok((zoom, colors)) = serde_json::from_slice::<(i32, [u32; 10])>(&bytes)
+        && (80..=150).contains(&zoom)
+        && colors.iter().all(|c| *c <= 0xffffff)
+    {
+        STYLE.set(Style { zoom, colors });
+    }
+}
+fn save_style(s: Style) {
+    STYLE.set(s);
+    if cfg!(test) {
+        return;
+    }
+    if let Some(p) = style_path()
+        && std::fs::create_dir_all(p.parent().unwrap())
+            .and_then(|_| std::fs::write(p, serde_json::to_vec(&(s.zoom, s.colors)).unwrap()))
+            .is_err()
+    {
+        STATE.with_borrow_mut(|a| a.status = "Appearance not saved".into());
+    }
+}
+fn color(i: usize) -> u32 {
+    rgb(STYLE.get().colors[i])
+}
+fn contrast(c: u32) -> u32 {
+    if (c & 255) * 299 + ((c >> 8) & 255) * 587 + (c >> 16) * 114 > 147000 {
+        rgb(0x101522)
+    } else {
+        0xffffff
+    }
+}
+fn px(x: i32) -> i32 {
+    (x * SCALE.get() + 50) / 100
+}
+fn logical(x: i32) -> i32 {
+    x * 100 / SCALE.get()
+}
+fn dimensions(r: RECT) -> (i32, i32) {
+    let z = STYLE
+        .get()
+        .zoom
+        .min((r.right * 100 / 738).min(r.bottom * 100 / 526).max(70));
+    SCALE.set(z);
+    (logical(r.right), logical(r.bottom))
+}
+unsafe fn style_view(dc: HDC, w: i32) {
+    let x = LEFT + 24;
+    let width = w - x - 24;
+    let s = STYLE.get();
+    label(dc, rect(x, 84, 170, 32), "Interface zoom", 18, color(4), 0);
+    button(dc, rect(w - 204, 80, 40, 38), "−", false);
+    label(
+        dc,
+        rect(w - 164, 80, 96, 38),
+        &format!("{}%", s.zoom),
+        17,
+        color(4),
+        DT_CENTER,
+    );
+    button(dc, rect(w - 68, 80, 40, 38), "+", false);
+    label(
+        dc,
+        rect(x, 122, width, 22),
+        if SCALE.get() < s.zoom {
+            "Enlarge the window to use the full zoom."
+        } else {
+            "Ctrl + / Ctrl − to zoom   ·   Ctrl 0 to reset"
+        },
+        14,
+        color(5),
+        0,
+    );
+    let card = width / 4;
+    for (i, name) in ["Night", "Day", "Forest", "Plum"].iter().enumerate() {
+        let left = x + i as i32 * card;
+        fill(
+            dc,
+            rect(left, 158, card - 7, 50),
+            if s.colors == PRESETS[i] {
+                color(3)
+            } else {
+                color(2)
+            },
+            14,
+        );
+        fill(
+            dc,
+            rect(left + 3, 161, card - 13, 44),
+            rgb(PRESETS[i][1]),
+            12,
+        );
+        fill(dc, rect(left + 11, 177, 12, 12), rgb(PRESETS[i][3]), 12);
+        label(
+            dc,
+            rect(left + 28, 161, card - 37, 44),
+            name,
+            15,
+            rgb(PRESETS[i][4]),
+            0,
+        );
+    }
+    label(
+        dc,
+        rect(x, 219, width, 32),
+        "Customize colors",
+        18,
+        color(4),
+        0,
+    );
+    let col = width / 2;
+    for (i, name) in TITLES.iter().enumerate() {
+        let left = x + i as i32 % 2 * col;
+        let y = 259 + i as i32 / 2 * 41;
+        fill(dc, rect(left, y, col - 7, 35), color(2), 12);
+        fill(dc, rect(left + 9, y + 6, 23, 23), color(i), 8);
+        label(
+            dc,
+            rect(left + 42, y, col - 52, 35),
+            name,
+            15,
+            contrast(color(2)),
+            0,
+        );
+    }
+    button(dc, rect(x, 472, 152, 36), "Reset defaults", false);
+    label(
+        dc,
+        rect(x + 163, 472, width - 165, 36),
+        "Saved on this PC",
+        14,
+        color(5),
+        0,
+    );
+}
+unsafe fn adjust(hwnd: HWND, w: i32, x: i32, y: i32) {
+    let mut s = STYLE.get();
+    let left = LEFT + 24;
+    let width = w - left - 24;
+    if (80..118).contains(&y) && (w - 204..w - 164).contains(&x) {
+        s.zoom = (s.zoom - 10).max(80)
+    } else if (80..118).contains(&y) && (w - 68..w - 28).contains(&x) {
+        s.zoom = (s.zoom + 10).min(150)
+    } else if (158..208).contains(&y) && (left..left + width / 4 * 4).contains(&x) {
+        s.colors = PRESETS[((x - left) / (width / 4)) as usize]
+    } else if (259..464).contains(&y)
+        && (left..left + width / 2 * 2).contains(&x)
+        && (y - 259) % 41 < 35
+    {
+        use windows_sys::Win32::UI::Controls::Dialogs::*;
+        let i = ((y - 259) / 41 * 2 + (x - left) / (width / 2)) as usize;
+        let mut palette = [0u32; 16];
+        for (k, v) in s.colors.iter().enumerate() {
+            palette[k] = rgb(*v);
+        }
+        let mut picker = CHOOSECOLORW {
+            lStructSize: size_of::<CHOOSECOLORW>() as u32,
+            hwndOwner: hwnd,
+            rgbResult: color(i),
+            lpCustColors: palette.as_mut_ptr(),
+            Flags: CC_RGBINIT | CC_FULLOPEN,
+            ..Default::default()
+        };
+        if ChooseColorW(&mut picker) == 0 {
+            return;
+        }
+        s.colors[i] = rgb(picker.rgbResult);
+    } else if (472..508).contains(&y) && (left..left + 152).contains(&x) {
+        s = Style {
+            zoom: 100,
+            colors: PRESETS[0],
+        }
+    } else {
+        return;
+    }
+    save_style(s);
+}
+unsafe fn new_view(dc: HDC, a: &App, w: i32) {
+    let x = LEFT + 28;
+    let width = w - x - 28;
+    label(
+        dc,
+        rect(x, 21, width - 105, 44),
+        "New conversation",
+        25,
+        color(4),
+        0,
+    );
+    button(dc, rect(w - 120, 22, 98, 40), "Cancel", false);
+    label(
+        dc,
+        rect(x, 100, width, 30),
+        "Signal username or phone number",
+        18,
+        color(4),
+        0,
+    );
+    fill(dc, rect(x, 145, width, 50), color(9), 16);
+    label(
+        dc,
+        rect(x, 203, width, 28),
+        "Use the full username (alex.42) or a number starting with +.",
+        14,
+        color(5),
+        0,
+    );
+    button(
+        dc,
+        rect(x, 251, 184, 44),
+        if a.waiting {
+            "Looking up…"
+        } else {
+            "Open chat"
+        },
+        true,
+    );
+    label(dc, rect(x, 312, width, 28), &a.status, 15, color(6), 0);
+    label(
+        dc,
+        rect(x, 368, width, 32),
+        "Opening a chat does not send a message.",
+        15,
+        color(5),
+        0,
+    );
+}
+
 const LEFT: i32 = 256;
 fn rect(x: i32, y: i32, w: i32, h: i32) -> RECT {
     RECT {
@@ -82,14 +353,21 @@ unsafe fn label(dc: HDC, mut r: RECT, s: &str, size: i32, color: u32, align: u32
     DeleteObject(f);
 }
 unsafe fn button(dc: HDC, r: RECT, s: &str, primary: bool) {
-    fill(dc, r, if primary { BLUE } else { PANEL }, 18);
-    label(dc, r, s, 16, WHITE, DT_CENTER);
+    fill(dc, r, if primary { color(3) } else { color(2) }, 18);
+    label(
+        dc,
+        r,
+        s,
+        16,
+        contrast(if primary { color(3) } else { color(2) }),
+        DT_CENTER,
+    );
 }
 fn active(a: &App) -> bool {
     a.ready && !a.chats.is_empty()
 }
 fn rows(h: i32) -> usize {
-    ((h - 176) / 68).max(1) as usize
+    ((h - 216) / 68).max(1) as usize
 }
 const EMOJI: [&str; 32] = [
     "😀", "😂", "🥹", "😍", "😎", "😭", "🥳", "😅", "❤️", "🔥", "✨", "💯", "👍", "👎", "🙏", "👏",
@@ -128,33 +406,61 @@ unsafe fn preferences(dc: HDC, a: &App, w: i32) {
     let x = LEFT + 24;
     let width = w - x - 24;
     let c = &a.chats[a.sel];
-    label(dc, rect(x, 20, width - 108, 44), "Settings", 26, WHITE, 0);
+    label(
+        dc,
+        rect(x, 20, width - 108, 44),
+        "Settings",
+        26,
+        color(4),
+        0,
+    );
     button(dc, rect(w - 120, 22, 98, 40), "Back", false);
+    button(
+        dc,
+        rect(w - 276, 22, 144, 40),
+        if a.appearance {
+            "Conversation"
+        } else {
+            "Appearance"
+        },
+        false,
+    );
+    if a.appearance {
+        style_view(dc, w);
+        return;
+    }
     label(
         dc,
         rect(x, 80, width, 28),
         &format!("Local nickname   /   {}", c.name),
         18,
-        WHITE,
+        color(4),
         0,
     );
-    fill(dc, rect(x, 118, width - 105, 44), PANEL, 14);
+    fill(dc, rect(x, 118, width - 105, 44), color(9), 14);
     button(dc, rect(w - 119, 118, 95, 44), "Save", true);
     label(
         dc,
         rect(x, 165, width, 26),
         "Only visible in Ripple. Clear and save to use the original name.",
         14,
-        MUTED,
+        color(5),
         0,
     );
-    label(dc, rect(x, 211, width, 31), "Sync from phone", 19, WHITE, 0);
+    label(
+        dc,
+        rect(x, 211, width, 31),
+        "Sync from phone",
+        19,
+        color(4),
+        0,
+    );
     label(
         dc,
         rect(x, 243, width, 26),
         "Silent phone request for contacts and groups. No chat history.",
         14,
-        MUTED,
+        color(5),
         0,
     );
     button(dc, rect(x, 280, 164, 42), "Request sync", false);
@@ -163,7 +469,7 @@ unsafe fn preferences(dc: HDC, a: &App, w: i32) {
         rect(x, 345, width, 30),
         "Signal Secure Backups",
         19,
-        WHITE,
+        color(4),
         0,
     );
     label(
@@ -171,7 +477,7 @@ unsafe fn preferences(dc: HDC, a: &App, w: i32) {
         rect(x, 378, width, 25),
         "Restore during Signal setup on your phone. Keep your key there.",
         14,
-        MUTED,
+        color(5),
         0,
     );
     button(
@@ -186,7 +492,7 @@ unsafe fn preferences(dc: HDC, a: &App, w: i32) {
         "Desktop transfer guide",
         false,
     );
-    label(dc, rect(x, 470, width, 30), &a.status, 16, MINT, 0);
+    label(dc, rect(x, 470, width, 30), &a.status, 16, color(6), 0);
 }
 const TIMES: &[(u32, &str)] = &[
     (0, "Off"),
@@ -223,7 +529,7 @@ unsafe fn timer_menu(hwnd: HWND, x: i32, y: i32) {
         let flags = if t == Some(*n) { MF_CHECKED } else { MF_STRING };
         AppendMenuW(menu, flags, i + 1, wide(title).as_ptr());
     }
-    let mut p = POINT { x, y };
+    let mut p = POINT { x: px(x), y: px(y) };
     ClientToScreen(hwnd, &mut p);
     let choice = TrackPopupMenu(
         menu,
@@ -253,12 +559,12 @@ unsafe extern "system" fn paste_proc(
     _: usize,
     parent: usize,
 ) -> isize {
-    if msg == WM_PASTE && STATE.with_borrow(|a| active(a) && !a.settings) {
+    if msg == WM_PASTE && STATE.with_borrow(|a| active(a) && !a.settings && !a.adding) {
         let hwnd = parent as HWND;
         let clip = crate::clipboard::read(hwnd);
         if !matches!(clip, Ok(None)) {
             STATE.with_borrow_mut(|a| {
-                if !active(a) || a.settings {
+                if !active(a) || a.settings || a.adding {
                     return;
                 }
                 match clip {
@@ -294,7 +600,7 @@ unsafe fn icon(dc: HDC, x: i32, y: i32, s: &str) {
         w!("Segoe UI Emoji"),
     );
     let prev = SelectObject(dc, f);
-    SetTextColor(dc, WHITE);
+    SetTextColor(dc, color(4));
     DrawTextW(
         dc,
         wide(s).as_ptr(),
@@ -312,19 +618,19 @@ unsafe fn toolbar(dc: HDC, a: &App, w: i32, h: i32) {
         icon(dc, w - 190 + i as i32 * 39, h - 68, glyph);
     }
     if let Some(m) = &a.chats[a.sel].attachment {
-        fill(dc, rect(x, h - 114, w - x - 20, 34), SIDE, 14);
+        fill(dc, rect(x, h - 114, w - x - 20, 34), color(1), 14);
         label(
             dc,
             rect(x + 12, h - 114, w - x - 85, 34),
             m.title(),
             15,
-            MINT,
+            color(6),
             0,
         );
         button(dc, rect(w - 52, h - 114, 32, 32), "×", false);
     }
     if a.emoji {
-        fill(dc, rect(x, h - 306, 370, 184), SIDE, 18);
+        fill(dc, rect(x, h - 306, 370, 184), color(1), 18);
         for (i, s) in EMOJI.iter().enumerate() {
             let r = rect(
                 x + 8 + i as i32 % 8 * 44,
@@ -349,7 +655,7 @@ unsafe fn toolbar(dc: HDC, a: &App, w: i32, h: i32) {
                 w!("Segoe UI Emoji"),
             );
             let prev = SelectObject(dc, f);
-            SetTextColor(dc, WHITE);
+            SetTextColor(dc, color(4));
             DrawTextW(
                 dc,
                 wide(s).as_ptr(),
@@ -372,10 +678,46 @@ unsafe fn action(hwnd: HWND, edit: HWND, w: i32, h: i32, x: i32, y: i32) -> bool
     }
     let text = read(edit);
     let left = LEFT + 20;
+    if STATE.with_borrow(|a| a.adding) {
+        if hit(w - 120, 22, 98, 40) {
+            let draft = STATE.with_borrow_mut(|a| {
+                a.adding = false;
+                a.open_peer = None;
+                a.status.clear();
+                std::mem::take(&mut a.chats[a.sel].draft)
+            });
+            SetWindowTextW(edit, wide(&draft).as_ptr());
+        } else if hit(LEFT + 28, 251, 184, 44) {
+            STATE.with_borrow_mut(|a| a.lookup(&text))
+        }
+        return true;
+    }
+    if !settings && hit(161, 19, 78, 40) {
+        if STATE.with_borrow(|a| !a.waiting) {
+            STATE.with_borrow_mut(|a| {
+                a.adding = true;
+                a.emoji = false;
+                a.chats[a.sel].draft = text;
+                a.status.clear()
+            });
+            SetWindowTextW(edit, w!(""));
+        }
+        return true;
+    }
+    if settings && hit(w - 276, 22, 144, 40) {
+        STATE.with_borrow_mut(|a| a.appearance = !a.appearance);
+        return true;
+    }
+    if settings && STATE.with_borrow(|a| a.appearance) && !hit(w - 120, 22, 98, 40) {
+        adjust(hwnd, w, x, y);
+        return true;
+    }
+
     if settings {
         if hit(w - 120, 22, 98, 40) {
             let draft = STATE.with_borrow_mut(|a| {
                 a.settings = false;
+                a.appearance = false;
                 std::mem::take(&mut a.chats[a.sel].draft)
             });
             SetWindowTextW(edit, wide(&draft).as_ptr());
@@ -494,7 +836,7 @@ unsafe fn bubble_menu(hwnd: HWND, x: i32, y: i32) {
         return;
     };
     let Some((peer, mine, meta)) = STATE.with_borrow(|a| {
-        if !active(a) || a.settings || a.emoji {
+        if !active(a) || a.settings || a.adding || a.emoji {
             return None;
         }
         let c = &a.chats[a.sel];
@@ -519,7 +861,7 @@ unsafe fn bubble_menu(hwnd: HWND, x: i32, y: i32) {
     if mine && recent(meta.stamp) {
         AppendMenuW(menu, MF_STRING, 2, w!("Delete for everyone…"));
     }
-    let mut pt = POINT { x, y };
+    let mut pt = POINT { x: px(x), y: px(y) };
     ClientToScreen(hwnd, &mut pt);
     let pick = TrackPopupMenu(
         menu,
@@ -597,28 +939,72 @@ fn image_height(meta: &Meta) -> i32 {
 unsafe fn paint(dc: HDC, a: &App, w: i32, h: i32) {
     BUBBLES.with_borrow_mut(|v| v.clear());
     SetBkMode(dc, TRANSPARENT as i32);
-    fill(dc, rect(0, 0, w, h), BG, 0);
-    fill(dc, rect(0, 0, LEFT, h), SIDE, 0);
-    fill(dc, rect(22, 23, 34, 34), BLUE, 34);
+    fill(dc, rect(0, 0, w, h), color(0), 0);
+    fill(dc, rect(0, 0, LEFT, h), color(1), 0);
+    fill(dc, rect(22, 23, 34, 34), color(3), 34);
     for d in [8, 13] {
         fill(
             dc,
             rect(22 + d, 23 + d, 34 - 2 * d, 34 - 2 * d),
-            if d == 8 { WHITE } else { BLUE },
+            if d == 8 { color(4) } else { color(3) },
             34,
         );
     }
-    label(dc, rect(68, 17, 170, 44), "Ripple", 25, WHITE, 0);
-    label(dc, rect(23, 78, 200, 23), "CONVERSATIONS", 13, MUTED, 0);
-    for (n, c) in a.chats.iter().skip(a.top).take(rows(h)).enumerate() {
-        let y = 110 + n as i32 * 68;
-        if a.sel == n + a.top {
-            fill(dc, rect(10, y, LEFT - 20, 62), PANEL, 20);
+    label(dc, rect(68, 17, 170, 44), "Ripple", 25, color(4), 0);
+
+    if active(a) && !a.settings && !a.adding {
+        button(dc, rect(161, 19, 78, 40), "+ New", true);
+        fill(dc, rect(14, 74, 228, 38), color(9), 16);
+        label(
+            dc,
+            rect(20, 74, 56, 38),
+            "Search",
+            14,
+            contrast(color(9)),
+            DT_CENTER,
+        );
+        if !a.query.is_empty() {
+            label(
+                dc,
+                rect(209, 74, 30, 38),
+                "×",
+                20,
+                contrast(color(9)),
+                DT_CENTER,
+            );
+        }
+    }
+    let indices = a.filtered();
+    label(
+        dc,
+        rect(23, 120, 207, 24),
+        &format!("CONVERSATIONS    {}", indices.len()),
+        13,
+        color(5),
+        0,
+    );
+    if indices.is_empty() && active(a) {
+        label(
+            dc,
+            rect(16, 160, 224, 40),
+            "No matches",
+            16,
+            color(5),
+            DT_CENTER,
+        );
+    }
+    for (n, &idx) in indices.iter().skip(a.top).take(rows(h)).enumerate() {
+        let c = &a.chats[idx];
+        let y = 150 + n as i32 * 68;
+        if a.sel == idx {
+            fill(dc, rect(4, y + 12, 4, 38), color(3), 4);
+
+            fill(dc, rect(10, y, LEFT - 20, 62), color(2), 20);
         }
         fill(
             dc,
             rect(22, y + 12, 38, 38),
-            if n % 2 == 0 { BLUE } else { rgb(0x267d73) },
+            if idx % 2 == 0 { color(3) } else { color(6) },
             38,
         );
         label(
@@ -626,11 +1012,22 @@ unsafe fn paint(dc: HDC, a: &App, w: i32, h: i32) {
             rect(22, y + 12, 38, 38),
             &a.display(c).chars().take(1).collect::<String>(),
             18,
-            WHITE,
+            contrast(if idx % 2 == 0 { color(3) } else { color(6) }),
             DT_CENTER,
         );
-        label(dc, rect(71, y + 7, 142, 24), a.display(c), 16, WHITE, 0);
-        let preview = if c.lines.last().is_some_and(|v| v.2.is_some()) {
+        label(dc, rect(71, y + 7, 142, 24), a.display(c), 16, color(4), 0);
+        let query = a.query.trim().to_lowercase();
+        let matched = if query.is_empty() {
+            None
+        } else {
+            c.lines
+                .iter()
+                .rev()
+                .find(|line| line.2.is_none() && line.0.to_lowercase().contains(&query))
+        };
+        let preview = if let Some(line) = matched {
+            line.0.as_str()
+        } else if c.lines.last().is_some_and(|v| v.2.is_some()) {
             "Disappearing message"
         } else {
             c.lines
@@ -638,14 +1035,27 @@ unsafe fn paint(dc: HDC, a: &App, w: i32, h: i32) {
                 .map(|x| x.0.as_str())
                 .unwrap_or("Start a conversation")
         };
-        label(dc, rect(71, y + 31, 159, 22), preview, 14, MUTED, 0);
+        label(dc, rect(71, y + 31, 159, 22), preview, 14, color(5), 0);
         if c.unread > 0 {
-            fill(dc, rect(221, y + 16, 9, 9), MINT, 9);
+            let badge = rect(208, y + 10, 30, 22);
+            fill(dc, badge, color(6), 20);
+            label(
+                dc,
+                badge,
+                &c.unread.min(99).to_string(),
+                13,
+                contrast(color(6)),
+                DT_CENTER,
+            );
         }
     }
     let cx = (LEFT + w) / 2;
     let cy = h / 2;
     if active(a) {
+        if a.adding {
+            new_view(dc, a, w);
+            return;
+        }
         if a.settings {
             preferences(dc, a, w);
             return;
@@ -666,7 +1076,7 @@ unsafe fn paint(dc: HDC, a: &App, w: i32, h: i32) {
             rect(LEFT + 26, 13, w - LEFT - 328, 30),
             a.display(c),
             21,
-            WHITE,
+            color(4),
             0,
         );
         label(
@@ -678,10 +1088,10 @@ unsafe fn paint(dc: HDC, a: &App, w: i32, h: i32) {
                 &c.id
             },
             14,
-            MUTED,
+            color(5),
             0,
         );
-        fill(dc, rect(LEFT, 78, w - LEFT, 1), PANEL, 0);
+        fill(dc, rect(LEFT, 78, w - LEFT, 1), color(2), 0);
         let saved = SaveDC(dc);
         let inset = if c.attachment.is_some() { 122 } else { 82 };
         IntersectClipRect(dc, LEFT, 80, w, h - inset);
@@ -717,7 +1127,7 @@ unsafe fn paint(dc: HDC, a: &App, w: i32, h: i32) {
             fill(
                 dc,
                 rect(x, bottom, width, height),
-                if *mine { BLUE } else { PANEL },
+                color(if *mine { 7 } else { 8 }),
                 24,
             );
             let mut y = bottom + 12;
@@ -751,7 +1161,7 @@ unsafe fn paint(dc: HDC, a: &App, w: i32, h: i32) {
                 );
                 y += pic.height + 8;
             }
-            SetTextColor(dc, WHITE);
+            SetTextColor(dc, contrast(color(if *mine { 7 } else { 8 })));
             DrawTextW(
                 dc,
                 t.as_ptr(),
@@ -773,17 +1183,22 @@ unsafe fn paint(dc: HDC, a: &App, w: i32, h: i32) {
                 rect(LEFT, cy - 24, w - LEFT, 48),
                 "Send the first message",
                 18,
-                MUTED,
+                color(5),
                 DT_CENTER,
             );
         }
         toolbar(dc, a, w, h);
-        fill(dc, rect(LEFT + 20, h - 72, w - LEFT - 218, 50), PANEL, 20);
+        fill(
+            dc,
+            rect(LEFT + 20, h - 72, w - LEFT - 218, 50),
+            color(9),
+            20,
+        );
         button(dc, rect(w - 68, h - 69, 46, 44), "➤", true);
         if a.demo {
             button(dc, rect(16, h - 60, 224, 42), "Connect Signal Login", true);
         } else {
-            label(dc, rect(19, h - 60, 220, 42), &a.status, 15, MINT, 0);
+            label(dc, rect(19, h - 60, 220, 42), &a.status, 15, color(6), 0);
         }
     } else if let Some(q) = &a.qr {
         let n = q.width() as i32;
@@ -796,7 +1211,7 @@ unsafe fn paint(dc: HDC, a: &App, w: i32, h: i32) {
             rect(LEFT, y - 71, w - LEFT, 50),
             "Link your phone",
             26,
-            WHITE,
+            color(4),
             DT_CENTER,
         );
         fill(dc, rect(x, y, side, side), 0xffffff, 0);
@@ -817,7 +1232,7 @@ unsafe fn paint(dc: HDC, a: &App, w: i32, h: i32) {
             rect(LEFT, y + side + 12, w - LEFT, 42),
             "Signal   /   Settings   /   Linked devices   /   +",
             16,
-            MUTED,
+            color(5),
             DT_CENTER,
         );
     } else {
@@ -826,7 +1241,7 @@ unsafe fn paint(dc: HDC, a: &App, w: i32, h: i32) {
             rect(LEFT, cy - 126, w - LEFT, 60),
             "Ripple  /  Signal Login",
             32,
-            WHITE,
+            color(4),
             DT_CENTER,
         );
         label(
@@ -834,7 +1249,7 @@ unsafe fn paint(dc: HDC, a: &App, w: i32, h: i32) {
             rect(LEFT + 8, cy - 66, w - LEFT - 16, 38),
             &a.status,
             16,
-            MUTED,
+            color(5),
             DT_CENTER,
         );
         if a.rx.is_none() {
@@ -843,7 +1258,7 @@ unsafe fn paint(dc: HDC, a: &App, w: i32, h: i32) {
                 rect(LEFT, cy + 130, w - LEFT, 32),
                 "First connection downloads Java 25 and signal-cli.",
                 14,
-                MUTED,
+                color(5),
                 DT_CENTER,
             );
             button(
@@ -866,7 +1281,7 @@ unsafe fn paint(dc: HDC, a: &App, w: i32, h: i32) {
             rect(22, h - 60, 210, 42),
             "Unofficial client",
             15,
-            MUTED,
+            color(5),
             0,
         );
     }
@@ -880,27 +1295,72 @@ unsafe fn read(edit: HWND) -> String {
     let n = GetWindowTextW(edit, buf.as_mut_ptr(), buf.len() as i32);
     String::from_utf16_lossy(&buf[..n as usize])
 }
-unsafe fn layout(hwnd: HWND, edit: HWND, w: i32, h: i32) {
-    let show = STATE.with_borrow(active);
-    if !edit.is_null() {
-        if STATE.with_borrow(|a| a.settings) {
-            MoveWindow(edit, LEFT + 34, 128, w - LEFT - 176, 26, 1);
+
+unsafe fn layout(hwnd: HWND, edit: HWND, _w: i32, _h: i32) {
+    if edit.is_null() {
+        return;
+    }
+    let mut r = RECT::default();
+    GetClientRect(hwnd, &mut r);
+    let (w, h) = dimensions(r);
+    let search = GetDlgItem(hwnd, 2);
+    let (show, settings, appearance, adding, waiting) =
+        STATE.with_borrow(|a| (active(a), a.settings, a.appearance, a.adding, a.waiting));
+    let f = font(px(17));
+    for child in [edit, search] {
+        SendMessageW(child, WM_SETFONT, f as usize, 1);
+    }
+    let old = EDIT_FONT.replace(f);
+    if !old.is_null() {
+        DeleteObject(old);
+    }
+    MoveWindow(search, px(80), px(82), px(128), px(23), 1);
+    ShowWindow(
+        search,
+        if show && !settings && !adding {
+            SW_SHOW
         } else {
-            MoveWindow(edit, LEFT + 34, h - 58, w - LEFT - 246, 26, 1);
-        }
-        ShowWindow(edit, if show { SW_SHOW } else { SW_HIDE });
-        if show {
-            SetFocus(edit);
-        }
+            SW_HIDE
+        },
+    );
+    let (x, y, width) = if adding {
+        (LEFT + 40, 158, w - LEFT - 80)
+    } else if settings {
+        (LEFT + 34, 128, w - LEFT - 176)
+    } else {
+        (LEFT + 34, h - 58, w - LEFT - 246)
+    };
+    MoveWindow(edit, px(x), px(y), px(width), px(26), 1);
+    SendMessageW(edit, 0xcf, (adding && waiting) as usize, 0);
+    ShowWindow(
+        edit,
+        if show && !appearance {
+            SW_SHOW
+        } else {
+            SW_HIDE
+        },
+    );
+    if show && !appearance && windows_sys::Win32::UI::Input::KeyboardAndMouse::GetFocus() != search
+    {
+        SetFocus(edit);
     }
     InvalidateRect(hwnd, null(), 0);
 }
+
 unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: usize, lp: isize) -> isize {
     let mut r = RECT::default();
     GetClientRect(hwnd, &mut r);
-    let (w, h) = (r.right, r.bottom);
+    let (w, h) = dimensions(r);
     let edit = GetDlgItem(hwnd, 1);
     match msg {
+        WM_COMMAND if wp & 65535 == 2 && wp >> 16 == 0x300 => {
+            let q = read(GetDlgItem(hwnd, 2));
+            STATE.with_borrow_mut(|a| {
+                a.query = q;
+                a.top = 0;
+            });
+            InvalidateRect(hwnd, null(), 0);
+        }
         WM_GETMINMAXINFO => {
             (*(lp as *mut MINMAXINFO)).ptMinTrackSize = POINT { x: 780, y: 580 };
         }
@@ -914,10 +1374,14 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: usize, lp: isize) -> is
             let mut ps = PAINTSTRUCT::default();
             let dest = BeginPaint(hwnd, &mut ps);
             let dc = CreateCompatibleDC(dest);
-            let buf = CreateCompatibleBitmap(dest, w, h);
+            let buf = CreateCompatibleBitmap(dest, r.right, r.bottom);
             let old = SelectObject(dc, buf);
+            SetMapMode(dc, MM_ANISOTROPIC);
+            SetWindowExtEx(dc, 100, 100, null_mut());
+            SetViewportExtEx(dc, SCALE.get(), SCALE.get(), null_mut());
             STATE.with_borrow(|a| paint(dc, a, w, h));
-            BitBlt(dest, 0, 0, w, h, dc, 0, 0, SRCCOPY);
+            SetMapMode(dc, MM_TEXT);
+            BitBlt(dest, 0, 0, r.right, r.bottom, dc, 0, 0, SRCCOPY);
             SelectObject(dc, old);
             DeleteObject(buf);
             DeleteDC(dc);
@@ -925,12 +1389,13 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: usize, lp: isize) -> is
         }
         WM_CTLCOLOREDIT => {
             let dc = wp as HDC;
-            SetTextColor(dc, WHITE);
-            SetBkColor(dc, PANEL);
-            SetDCBrushColor(dc, PANEL);
+            SetTextColor(dc, contrast(color(9)));
+            SetBkColor(dc, color(9));
+            SetDCBrushColor(dc, color(9));
             return GetStockObject(DC_BRUSH) as isize;
         }
         WM_TIMER => {
+            let waiting = STATE.with_borrow(|a| a.waiting);
             let (dirty, changed) = STATE.with_borrow_mut(|a| {
                 let before = active(a);
                 let mut dirty = a.expire(
@@ -950,7 +1415,21 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: usize, lp: isize) -> is
                 }
                 (dirty, before != active(a))
             });
-            if changed {
+            let opened = STATE.with_borrow_mut(|a| {
+                let i = a.open_peer.take()?;
+                a.open_chat(i);
+                a.adding = false;
+                Some((i, std::mem::take(&mut a.chats[i].draft)))
+            });
+            if let Some((i, draft)) = opened {
+                SetWindowTextW(GetDlgItem(hwnd, 2), w!(""));
+                STATE.with_borrow_mut(|a| a.top = i.saturating_sub(rows(h) - 1));
+                SetWindowTextW(edit, wide(&draft).as_ptr());
+                layout(hwnd, edit, w, h);
+            } else if waiting != STATE.with_borrow(|a| a.waiting) {
+                layout(hwnd, edit, w, h);
+            } else if changed {
+                SetWindowTextW(GetDlgItem(hwnd, 2), w!(""));
                 SetWindowTextW(edit, w!(""));
                 layout(hwnd, edit, w, h);
             } else if dirty {
@@ -965,11 +1444,11 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: usize, lp: isize) -> is
             ScreenToClient(hwnd, &mut pos);
             let up = (wp >> 16) as i16 > 0;
             STATE.with_borrow_mut(|a| {
-                if pos.x < LEFT {
+                if logical(pos.x) < LEFT {
                     a.top = if up {
                         a.top.saturating_sub(1)
                     } else {
-                        (a.top + 1).min(a.chats.len().saturating_sub(rows(h)))
+                        (a.top + 1).min(a.filtered().len().saturating_sub(rows(h)))
                     };
                 } else if let Some(chat) = a.chats.get(a.sel) {
                     a.scroll = if up {
@@ -1000,14 +1479,26 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: usize, lp: isize) -> is
             InvalidateRect(hwnd, null(), 0);
         }
         WM_RBUTTONUP => {
-            bubble_menu(hwnd, lp as i16 as i32, (lp >> 16) as i16 as i32);
+            bubble_menu(
+                hwnd,
+                logical(lp as i16 as i32),
+                logical((lp >> 16) as i16 as i32),
+            );
         }
         WM_LBUTTONUP => {
-            let x = lp as i16 as i32;
-            let y = (lp >> 16) as i16 as i32;
+            let x = logical(lp as i16 as i32);
+            let y = logical((lp >> 16) as i16 as i32);
             let hit = |r: RECT| x >= r.left && x < r.right && y >= r.top && y < r.bottom;
             if action(hwnd, edit, w, h, x, y) {
                 layout(hwnd, edit, w, h);
+                return 0;
+            }
+            if hit(rect(14, 74, 228, 38)) && STATE.with_borrow(active) {
+                let search = GetDlgItem(hwnd, 2);
+                if x >= 209 {
+                    SetWindowTextW(search, w!(""));
+                }
+                SetFocus(search);
                 return 0;
             }
             let draft = read(edit);
@@ -1026,27 +1517,29 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: usize, lp: isize) -> is
                 } else if a.demo && hit(rect(16, h - 60, 224, 42)) {
                     a.connect();
                     return Some(String::new());
-                } else if x < LEFT && y >= 110 {
-                    let n = ((y - 110) / 68) as usize;
-                    let idx = a.top + n;
+                } else if x < LEFT && y >= 150 {
+                    let n = ((y - 150) / 68) as usize;
+                    let idx = *a.filtered().get(a.top + n)?;
                     if n < rows(h) && idx < a.chats.len() {
                         a.chats[a.sel].draft = draft;
-                        a.sel = idx;
-                        a.scroll = 0;
-                        a.chats[idx].unread = 0;
+                        a.open_chat(idx);
                         return Some(std::mem::take(&mut a.chats[idx].draft));
                     }
                 }
                 None
             });
             if let Some(s) = replacement {
+                SetFocus(edit);
                 SetWindowTextW(edit, wide(&s).as_ptr());
             }
             layout(hwnd, edit, w, h);
         }
         SUBMIT => {
             let s = read(edit);
-            if STATE.with_borrow(|a| a.settings) {
+            if STATE.with_borrow(|a| a.adding) {
+                STATE.with_borrow_mut(|a| a.lookup(&s));
+                layout(hwnd, edit, w, h);
+            } else if STATE.with_borrow(|a| a.settings) {
                 STATE.with_borrow_mut(|a| a.rename(&s));
             } else if STATE.with_borrow_mut(|a| {
                 a.emoji = false;
@@ -1064,6 +1557,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: usize, lp: isize) -> is
     0
 }
 pub fn run() {
+    load_style();
     // All HWNDs, GDI resources and UI state stay on this thread.
     unsafe {
         let instance = GetModuleHandleW(null());
@@ -1081,7 +1575,7 @@ pub fn run() {
         let hwnd = CreateWindowExW(
             0,
             cls,
-            w!("Ripple  •  Signal Login 0.7"),
+            w!("Ripple  •  Signal Login 0.8"),
             WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
@@ -1110,8 +1604,25 @@ pub fn run() {
             null(),
         );
         windows_sys::Win32::UI::Shell::SetWindowSubclass(edit, Some(paste_proc), 1, hwnd as usize);
-        let f = font(17);
-        SendMessageW(edit, WM_SETFONT, f as usize, 1);
+
+        let search = CreateWindowExW(
+            0,
+            w!("EDIT"),
+            w!(""),
+            WS_CHILD | WS_TABSTOP | ES_AUTOHSCROLL as u32,
+            0,
+            0,
+            1,
+            1,
+            hwnd,
+            2 as _,
+            instance,
+            null(),
+        );
+
+        SendMessageW(search, 0xc5, 100, 0);
+        layout(hwnd, edit, 0, 0);
+
         SendMessageW(edit, 0x00c5, 2000, 0);
         SetTimer(hwnd, 1, 100, None);
         #[cfg(test)]
@@ -1128,14 +1639,22 @@ pub fn run() {
             SendMessageW(hwnd, SUBMIT, 0, 0);
             STATE.with_borrow(|a| assert_eq!(a.chats[0].lines.last().unwrap().0, "გამარჯობა"));
             SetWindowTextW(edit, w!("draft"));
-            click(50, 199);
+            click(50, 239);
             assert_eq!(read(edit), "");
-            click(50, 124);
+            click(50, 164);
             assert_eq!(read(edit), "draft");
             let w = area.right;
             let h = area.bottom;
             click(w - 90, 35);
             assert!(STATE.with_borrow(|a| a.settings));
+            click(w - 210, 38);
+            click(LEFT + 34 + (w - LEFT - 48) / 4, 172);
+            assert_eq!(STYLE.get().colors, PRESETS[1]);
+            click(w - 42, 93);
+            assert_eq!(SCALE.get(), 110);
+            click(px(LEFT + 50), px(482));
+            assert_eq!(SCALE.get(), 100);
+            click(w - 210, 38);
             SetWindowTextW(edit, w!("My buddy"));
             SendMessageW(hwnd, SUBMIT, 0, 0);
             STATE.with_borrow(|a| assert_eq!(a.display(&a.chats[0]), "My buddy"));
@@ -1154,7 +1673,7 @@ pub fn run() {
             let bmp = CreateCompatibleBitmap(dc, 1000, 690);
             let previous = SelectObject(mem, bmp);
             STATE.with_borrow(|a| paint(mem, a, 1000, 690));
-            assert_eq!(GetPixel(mem, 6, 6), SIDE);
+            assert_eq!(GetPixel(mem, 6, 6), color(1));
             let red = media::preview("R0lGODlhAQABAIAAAP8AAP8AACwAAAAAAQABAAACAUwAOw==").unwrap();
             assert_eq!(red.pixels[0] & 0xffffff, 0xff0000);
             STATE.with_borrow_mut(|a| {
@@ -1180,13 +1699,57 @@ pub fn run() {
             DeleteObject(bmp);
             DeleteDC(mem);
             ReleaseDC(hwnd, dc);
+            SetWindowTextW(search, w!("გამარჯობა"));
+            STATE.with_borrow(|a| assert_eq!(a.filtered(), vec![0]));
+            SetWindowTextW(search, w!("xyz_not_here"));
+            STATE.with_borrow(|a| assert!(a.filtered().is_empty()));
+            SetWindowTextW(edit, w!("hold"));
+            click(183, 33);
+            SetWindowTextW(edit, w!("alex.42"));
+            SendMessageW(hwnd, SUBMIT, 0, 0);
+            SendMessageW(hwnd, WM_TIMER, 1, 0);
+            STATE.with_borrow(|a| {
+                assert_eq!(a.display(&a.chats[a.sel]), "alex.42");
+                assert!(a.chats[a.sel].lines.is_empty());
+                assert!(a.query.is_empty());
+            });
+            click(50, 164);
+            assert_eq!(read(edit), "hold");
             DestroyWindow(hwnd);
-            DeleteObject(f);
+            DeleteObject(EDIT_FONT.replace(null_mut()));
             return;
         }
         ShowWindow(hwnd, SW_SHOW);
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+            if msg.message == WM_KEYDOWN {
+                let ctrl = windows_sys::Win32::UI::Input::KeyboardAndMouse::GetKeyState(17) < 0;
+                if ctrl && matches!(msg.wParam, 187 | 107 | 189 | 109 | 48) {
+                    let mut s = STYLE.get();
+                    s.zoom = match msg.wParam {
+                        48 => 100,
+                        187 | 107 => (s.zoom + 10).min(150),
+                        _ => (s.zoom - 10).max(80),
+                    };
+                    save_style(s);
+                    layout(hwnd, edit, 0, 0);
+                    continue;
+                }
+                if ctrl && msg.wParam == 70 && IsWindowVisible(search) != 0 {
+                    SetFocus(search);
+                    SendMessageW(search, 0xb1, 0, -1);
+                    continue;
+                }
+                if msg.hwnd == search && matches!(msg.wParam, 13 | 27) {
+                    if msg.wParam == 27 {
+                        SetWindowTextW(search, w!(""));
+                        SetFocus(edit);
+                    } else {
+                        SendMessageW(hwnd, WM_LBUTTONUP, 0, ((px(166) << 16) | px(50)) as isize);
+                    }
+                    continue;
+                }
+            }
             if msg.hwnd == edit
                 && msg.message == WM_KEYDOWN
                 && ((msg.wParam == 86
@@ -1206,7 +1769,7 @@ pub fn run() {
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
-        DeleteObject(f);
+        DeleteObject(EDIT_FONT.replace(null_mut()));
     }
 }
 

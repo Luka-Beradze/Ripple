@@ -152,6 +152,7 @@ fn incoming(v: &Value) -> Option<Event> {
 }
 #[derive(Default)]
 struct Session {
+    lookups: HashMap<u64, String>,
     me: String,
     previews: HashMap<u64, (String, u64, String)>,
     sent_pics: HashMap<u64, crate::media::Preview>,
@@ -283,6 +284,20 @@ impl Session {
                     tx.send(Event::Notice("Contacts unavailable".into())).ok();
                 }
             }
+            _ if self.lookups.contains_key(&id) => {
+                let input = self.lookups.remove(&id).unwrap();
+                let result = value
+                    .as_array()
+                    .and_then(|rows| rows.first())
+                    .unwrap_or(value);
+                let found = address(result).filter(|_| !error && result["isRegistered"] != false);
+                tx.send(if let Some(aci) = found {
+                    Event::Found(aci.into(), input)
+                } else {
+                    Event::Missing
+                })
+                .ok();
+            }
             _ if self.deletes.contains_key(&id) => {
                 let (peer, stamp) = self.deletes.remove(&id).unwrap();
                 let ok = !error
@@ -363,6 +378,17 @@ impl Session {
     fn send(&mut self, msg: Out, out: &mut impl Write) -> R<()> {
         self.count += 1;
         let id = 10 + self.count;
+        if let Out::Lookup(q) = msg {
+            let mut params = json!({"account":self.me});
+            params[if q.starts_with('+') {
+                "recipient"
+            } else {
+                "username"
+            }] = json!([q]);
+            rpc(out, id, "getUserStatus", params)?;
+            self.lookups.insert(id, q);
+            return Ok(());
+        }
         if let Out::Unsend(peer, stamp) = msg {
             if !crate::recent(stamp) {
                 return Err("Unsend window expired");
@@ -763,4 +789,37 @@ fn incoming_image_to_chat() {
     assert_eq!(app.chats[0].lines[0].3.images.len(), 1);
     app.event(Event::Removed("alice".into(), false, 123));
     assert!(app.chats[0].lines.is_empty());
+}
+
+#[test]
+fn contact_lookup_only_requests_status() {
+    let mut s = Session {
+        me: "local".into(),
+        ..Default::default()
+    };
+    let (tx, rx) = mpsc::channel();
+    for (query, key, registered) in [
+        ("alex.42", "username", true),
+        ("+995555123456", "recipient", false),
+    ] {
+        let mut buf = Vec::new();
+        s.send(Out::Lookup(query.into()), &mut buf).unwrap();
+        let r: Value = serde_json::from_slice(&buf).unwrap();
+        assert_eq!(r["method"], "getUserStatus");
+        assert_eq!(r["params"][key], json!([query]));
+        buf.clear();
+        s.event(
+            json!({"id":r["id"],"result":[{"uuid":"peer","isRegistered":registered}]}),
+            &tx,
+            &mut buf,
+        )
+        .unwrap();
+        assert!(buf.is_empty());
+        let event = rx.try_recv().unwrap();
+        if registered {
+            assert!(matches!(event,Event::Found(id,name) if id=="peer"&&name==query))
+        } else {
+            assert!(matches!(event, Event::Missing))
+        }
+    }
 }

@@ -27,6 +27,7 @@ fn recent(stamp: u64) -> bool {
     stamp != 0 && stamp <= now && now - stamp < 86_400_000
 }
 enum Out {
+    Lookup(String),
     Unsend(String, u64),
     Save(String, Attachment, std::path::PathBuf),
     Message(String, String, Option<Media>),
@@ -40,6 +41,8 @@ fn describe(text: &str, media: Option<&Media>) -> String {
     }
 }
 enum Event {
+    Found(String, String),
+    Missing,
     Qr(String),
     Contact(String, String),
     Ready(String),
@@ -74,6 +77,11 @@ struct App {
     serial: u64,
     emoji: bool,
     settings: bool,
+    appearance: bool,
+    adding: bool,
+    waiting: bool,
+    query: String,
+    open_peer: Option<usize>,
     me: String,
     names: names::Names,
     names_ok: bool,
@@ -95,6 +103,11 @@ impl Default for App {
             serial: 0,
             emoji: false,
             settings: false,
+            appearance: false,
+            adding: false,
+            waiting: false,
+            query: String::new(),
+            open_peer: None,
             me: String::new(),
             names: names::Names::new(),
             names_ok: true,
@@ -114,6 +127,75 @@ impl Default for App {
 impl App {
     fn display<'a>(&'a self, c: &'a Chat) -> &'a str {
         self.names.get(&c.id).unwrap_or(&c.name)
+    }
+    fn filtered(&self) -> Vec<usize> {
+        let q = self.query.trim().to_lowercase();
+        self.chats
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| {
+                q.is_empty()
+                    || [self.display(c), &c.name, &c.id]
+                        .iter()
+                        .any(|s| s.to_lowercase().contains(&q))
+                    || self
+                        .names
+                        .get(&format!("added:{}", c.id))
+                        .is_some_and(|s| s.to_lowercase().contains(&q))
+                    || c.lines
+                        .iter()
+                        .any(|l| l.2.is_none() && l.0.to_lowercase().contains(&q))
+            })
+            .map(|(i, _)| i)
+            .collect()
+    }
+    fn lookup(&mut self, input: &str) {
+        if self.waiting {
+            return;
+        }
+        let q = input.trim().trim_start_matches('@');
+        let q = if q.starts_with('+') {
+            q.replace([' ', '-', '(', ')'], "")
+        } else {
+            q.to_string()
+        };
+        let valid = if let Some(n) = q.strip_prefix('+') {
+            (5..=15).contains(&n.len())
+                && !n.starts_with('0')
+                && n.bytes().all(|b| b.is_ascii_digit())
+        } else {
+            q.len() <= 128
+                && q.rsplit_once('.').is_some_and(|(n, d)| {
+                    !n.is_empty()
+                        && n.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                        && d.len() >= 2
+                        && d.bytes().all(|b| b.is_ascii_digit())
+                })
+        };
+        if !valid {
+            self.status = "Enter name.42 or a number with country code".into();
+            return;
+        }
+        if self.demo {
+            self.event(Event::Found(format!("demo-{}", q.to_lowercase()), q));
+            return;
+        }
+        if self
+            .tx
+            .as_ref()
+            .is_some_and(|t| t.try_send(Out::Lookup(q)).is_ok())
+        {
+            self.waiting = true;
+            self.status = "Looking up contact…".into();
+        } else {
+            self.status = "Lookup unavailable".into()
+        }
+    }
+    fn open_chat(&mut self, i: usize) {
+        self.sel = i;
+        self.scroll = 0;
+        self.chats[i].unread = 0;
+        self.emoji = false;
     }
     fn rename(&mut self, value: &str) {
         if !self.names_ok {
@@ -200,7 +282,7 @@ impl App {
         for (i, c) in self.chats.iter_mut().enumerate() {
             c.lines.retain_mut(|(_, _, expiry, _, _)| {
                 let Some(e) = expiry else { return true };
-                if viewing && i == self.sel && !self.settings && e.start.is_none() {
+                if viewing && i == self.sel && !self.settings && !self.adding && e.start.is_none() {
                     e.start = Some(now)
                 }
                 let gone = e.start.is_some_and(|t| {
@@ -230,11 +312,46 @@ impl App {
     }
     fn event(&mut self, e: Event) {
         match e {
+            Event::Missing => {
+                self.waiting = false;
+                self.status = "No match. Check the exact username or phone visibility.".into();
+            }
+            Event::Found(id, name) => {
+                self.waiting = false;
+                if !self.adding {
+                    return;
+                }
+                let i = self.index(&id);
+                if self.chats[i].name == id {
+                    self.chats[i].name = name.clone()
+                }
+                self.names.insert(format!("added:{id}"), name);
+                self.status = if self.demo {
+                    "Offline demo"
+                } else if !self.names_ok || names::save(&self.me, &self.names).is_err() {
+                    "Added for this session"
+                } else {
+                    "Chat ready"
+                }
+                .into();
+                self.open_peer = Some(i);
+            }
             Event::Ready(me) => {
                 self.me = me;
                 match names::load(&self.me) {
                     Ok(map) => self.names = map,
                     Err(_) => self.names_ok = false,
+                }
+                let added: Vec<_> = self
+                    .names
+                    .iter()
+                    .filter_map(|(id, n)| Some((id.strip_prefix("added:")?.to_owned(), n.clone())))
+                    .collect();
+                for (id, name) in added {
+                    let i = self.index(&id);
+                    if self.chats[i].name == id {
+                        self.chats[i].name = name
+                    }
                 }
                 self.ready = true;
                 self.qr = None;
@@ -242,7 +359,14 @@ impl App {
             }
             Event::Contact(id, name) => {
                 let i = self.index(&id);
-                self.chats[i].name = name;
+                self.chats[i].name = if name == id {
+                    self.names
+                        .get(&format!("added:{id}"))
+                        .cloned()
+                        .unwrap_or(name)
+                } else {
+                    name
+                };
                 self.qr = None;
             }
             Event::Timer(id, seconds) => {
@@ -324,6 +448,9 @@ impl App {
             Event::Stopped(s) => {
                 self.ready = false;
                 self.settings = false;
+                self.adding = false;
+                self.waiting = false;
+                self.open_peer = None;
                 self.qr = None;
                 self.rx = None;
                 self.status = s;
@@ -449,4 +576,23 @@ fn deletion_scope() {
     assert_eq!(a.chats[0].lines.len(), 1);
     assert!(!a.chats[0].lines[0].1);
     assert_eq!(a.chats[1].lines.len(), 1);
+}
+
+#[test]
+fn new_conversation_validation_and_cancel() {
+    let mut app = App::default();
+    app.preview();
+    app.adding = true;
+    app.lookup("alex");
+    assert!(app.open_peer.is_none());
+    app.lookup("+995 555-123-456");
+    let first = app.open_peer.take().unwrap();
+    app.lookup("+995555123456");
+    assert_eq!(app.open_peer.take(), Some(first));
+    app.adding = false;
+    app.waiting = true;
+    app.event(Event::Found("late".into(), "late.42".into()));
+    assert!(!app.waiting && app.open_peer.is_none());
+    app.query = "late".into();
+    assert!(app.filtered().is_empty());
 }
