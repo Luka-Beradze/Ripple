@@ -1,10 +1,18 @@
-# Ripple Login 0.5.0
+# Ripple Login 0.6.0
 
 A separate, experimental Windows x64 edition for Signal accounts created without a phone number. It keeps the Rust desktop interface and uses signal-cli 0.14.11 for the Signal connection. It does not change your original Ripple installation, your phone number or your Signal account settings.
 
-## Upgrade from 0.3 or 0.4
+## Upgrade from 0.3, 0.4 or 0.5
 
 Close the previous window and extract this version to a separate folder. Run ripple-login.exe and choose Connect Signal Login. Both releases use the same account and runtime folder. Leave that folder in place. Old sessions did not save a chat history, so closing the old app clears its visible messages. If a QR appears unexpectedly, check your linked devices before creating another link.
+
+## Right-click a message
+
+- **Delete from Ripple** removes a bubble from this window only. Other devices and files remain unchanged.
+- **Delete for everyone** appears on your own confirmed messages sent within 24 hours. Confirm to request deletion through Signal. Removal is best effort. Recipients may retain copies or quotes.
+- **Save as** appears for each available image or video. Pick a new filename. Existing files are never overwritten. View-once media is excluded.
+
+The backend now automatically downloads incoming attachments into its local account storage, which can consume bandwidth and disk space. Save as creates a separate copy. Local deletion and message expiration do not clean up cached files or saved copies. Older versions skipped incoming attachments, so earlier files may need to be sent again. Only messages received during this run appear here.
 
 ## Composer and disappearing messages
 
@@ -40,7 +48,7 @@ New messages with a known timer disappear from the local view. Outgoing timers s
 
 The first-run packages and account data live under %LOCALAPPDATA%\RippleLogin. The account directory is managed by signal-cli and contains sensitive local data. This edition does not use the previous prototype's SQLCipher database. Unlink on the phone to revoke future access. Unlinking does not erase local files. The app does not automatically update the bundled runtime or backend.
 
-Direct text and outgoing images or GIFs. No group UI, calls, manual lookup, incoming attachment downloads, history browser or safety-number verification. The client can receive events it does not display. Remote deletion sync is unavailable. Avoid sensitive conversations in this prototype.
+Direct text and outgoing images or GIFs. No group UI, calls, manual lookup, history browser or safety-number verification. The client can receive events it does not display. Remote deletion events are matched by conversation, sender and timestamp. Avoid sensitive conversations in this prototype.
 
 Local tests simulate pairing with a null number, reconnecting by ACI, filtering QR capabilities, UI interaction, release metadata and checksums. The new media and sync requests have been tested locally with synthetic data. Live delivery is unverified.
 
@@ -52,5 +60,3 @@ Upstream projects
 - https://github.com/AsamK/signal-cli/releases/tag/v0.14.11
 - https://github.com/AsamK/signal-cli/issues/2140
 - https://github.com/adoptium/temurin25-binaries/releases/latest
-
-
