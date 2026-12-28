@@ -1,0 +1,350 @@
+#![windows_subsystem = "windows"]
+
+mod media;
+mod names;
+mod setup;
+use media::Media;
+mod signal;
+mod ui;
+use std::sync::mpsc;
+enum Out {
+    Message(String, String, Option<Media>),
+    Sync,
+    Timer(String, u32),
+}
+fn describe(text: &str, media: Option<&Media>) -> String {
+    match media {
+        Some(m) => format!("[{}] {}", m.title(), text),
+        None => text.to_owned(),
+    }
+}
+enum Event {
+    Qr(String),
+    Contact(String, String),
+    Ready(String),
+    Text(String, String, bool),
+    Failed(String, String),
+    Timer(String, u32),
+    Timed(String, String, bool, u32),
+    Notice(String),
+    Stopped(String),
+}
+use std::time::{Duration, Instant};
+#[derive(Debug, PartialEq)]
+struct Expiry {
+    seconds: u32,
+    start: Option<Instant>,
+}
+#[derive(Default)]
+struct Chat {
+    id: String,
+    name: String,
+    lines: Vec<(String, bool, Option<Expiry>)>,
+    timer: Option<u32>,
+    draft: String,
+    attachment: Option<Media>,
+    unread: usize,
+}
+struct App {
+    chats: Vec<Chat>,
+    emoji: bool,
+    settings: bool,
+    me: String,
+    names: names::Names,
+    names_ok: bool,
+    sel: usize,
+    top: usize,
+    scroll: usize,
+    demo: bool,
+    ready: bool,
+    status: String,
+    qr: Option<qrcode::QrCode>,
+    rx: Option<mpsc::Receiver<Event>>,
+
+    tx: Option<mpsc::SyncSender<Out>>,
+}
+impl Default for App {
+    fn default() -> Self {
+        Self {
+            chats: vec![],
+            emoji: false,
+            settings: false,
+            me: String::new(),
+            names: names::Names::new(),
+            names_ok: true,
+            sel: 0,
+            top: 0,
+            scroll: 0,
+            demo: false,
+            ready: false,
+            status: "Link without a phone number".into(),
+            qr: None,
+            rx: None,
+
+            tx: None,
+        }
+    }
+}
+impl App {
+    fn display<'a>(&'a self, c: &'a Chat) -> &'a str {
+        self.names.get(&c.id).unwrap_or(&c.name)
+    }
+    fn rename(&mut self, value: &str) {
+        if !self.names_ok {
+            self.status = "Cannot read nicknames".into();
+            return;
+        }
+        let name = value.trim();
+        if name.chars().count() > 45 {
+            self.status = "Max 45 characters".into();
+            return;
+        }
+        let mut next = self.names.clone();
+        let id = &self.chats[self.sel].id;
+        if name.is_empty() {
+            next.remove(id);
+        } else {
+            next.insert(id.clone(), name.into());
+        }
+        if !self.demo
+            && let Err(e) = names::save(&self.me, &next)
+        {
+            self.status = e.into();
+            return;
+        }
+        self.names = next;
+        self.status = "Nickname saved".into();
+    }
+    fn sync(&mut self) {
+        self.status = if self.demo {
+            "Offline demo"
+        } else if self
+            .tx
+            .as_ref()
+            .is_some_and(|t| t.try_send(Out::Sync).is_ok())
+        {
+            "Requesting sync…"
+        } else {
+            "Unable to sync"
+        }
+        .into();
+    }
+    fn preview(&mut self) {
+        *self = Self::default();
+        self.demo = true;
+        self.ready = true;
+        self.status = "Offline demo".into();
+        for (id, name) in [("echo", "Local echo"), ("notes", "My notes")] {
+            self.event(Event::Contact(id.into(), name.into()))
+        }
+        self.event(Event::Text(
+            "echo".into(),
+            "Welcome to Ripple. Try sending a message here.".into(),
+            false,
+        ));
+        self.event(Event::Text(
+            "echo".into(),
+            "This conversation stays on your computer.".into(),
+            false,
+        ));
+    }
+    fn connect(&mut self) {
+        *self = Self::default();
+
+        {
+            let (tx, rx) = mpsc::channel();
+            self.rx = Some(rx);
+            self.tx = Some(signal::start(tx));
+            self.status = "Checking local components…".into();
+        }
+    }
+    fn index(&mut self, id: &str) -> usize {
+        if let Some(i) = self.chats.iter().position(|c| c.id == id) {
+            return i;
+        }
+        self.chats.push(Chat {
+            id: id.into(),
+            name: id.into(),
+            ..Default::default()
+        });
+        self.chats.len() - 1
+    }
+    fn expire(&mut self, now: Instant, viewing: bool) -> bool {
+        let mut dirty = false;
+        for (i, c) in self.chats.iter_mut().enumerate() {
+            c.lines.retain_mut(|(_, _, expiry)| {
+                let Some(e) = expiry else { return true };
+                if viewing && i == self.sel && !self.settings && e.start.is_none() {
+                    e.start = Some(now)
+                }
+                let gone = e.start.is_some_and(|t| {
+                    now.saturating_duration_since(t) >= Duration::from_secs(e.seconds as u64)
+                });
+                dirty |= gone;
+                !gone
+            });
+        }
+        dirty
+    }
+    fn set_timer(&mut self, seconds: u32) {
+        let c = &mut self.chats[self.sel];
+        if self.demo {
+            c.timer = Some(seconds);
+            return;
+        }
+        if self
+            .tx
+            .as_ref()
+            .is_some_and(|tx| tx.try_send(Out::Timer(c.id.clone(), seconds)).is_ok())
+        {
+            self.status = "Updating timer…".into()
+        } else {
+            self.status = "Timer unavailable".into()
+        }
+    }
+    fn event(&mut self, e: Event) {
+        match e {
+            Event::Ready(me) => {
+                self.me = me;
+                match names::load(&self.me) {
+                    Ok(map) => self.names = map,
+                    Err(_) => self.names_ok = false,
+                }
+                self.ready = true;
+                self.qr = None;
+                self.status = "Connected".into()
+            }
+            Event::Contact(id, name) => {
+                let i = self.index(&id);
+                self.chats[i].name = name;
+                self.qr = None;
+            }
+            Event::Timer(id, seconds) => {
+                let i = self.index(&id);
+                self.chats[i].timer = Some(seconds);
+            }
+            Event::Text(id, body, mine) => {
+                let i = self.index(&id);
+                let seconds = self.chats[i].timer.unwrap_or_default();
+                self.event(Event::Timed(id, body, mine, seconds));
+            }
+            Event::Timed(id, body, mine, seconds) => {
+                let i = self.index(&id);
+                let c = &mut self.chats[i];
+                if c.lines.len() >= 200 {
+                    c.lines.remove(0);
+                }
+                let expiry = (seconds > 0).then(|| Expiry {
+                    seconds,
+                    start: mine.then(Instant::now),
+                });
+                c.lines.push((body, mine, expiry));
+                if i != self.sel && !mine {
+                    c.unread += 1
+                }
+                if mine {
+                    self.status = if self.demo { "Offline demo" } else { "Sent" }.into();
+                }
+            }
+            Event::Failed(id, _body) => {
+                let i = self.index(&id);
+                self.chats[i]
+                    .lines
+                    .push(("Send unconfirmed".to_owned(), true, None));
+                self.status = "Send unconfirmed".into();
+            }
+            Event::Notice(s) => self.status = s,
+            Event::Stopped(s) => {
+                self.ready = false;
+                self.settings = false;
+                self.qr = None;
+                self.rx = None;
+                self.status = s;
+            }
+            Event::Qr(s) => {
+                self.qr = qrcode::QrCode::new(s.as_bytes()).ok();
+                self.status = "Waiting for phone".into()
+            }
+        }
+    }
+    fn submit(&mut self, text: String) -> bool {
+        let text = text.trim().to_owned();
+        if !self.ready
+            || self.chats.is_empty()
+            || (text.is_empty() && self.chats[self.sel].attachment.is_none())
+        {
+            return false;
+        }
+        let id = self.chats[self.sel].id.clone();
+        let media = self.chats[self.sel].attachment.clone();
+        if self.demo {
+            let text = describe(&text, media.as_ref());
+            self.event(Event::Text(id.clone(), text.clone(), true));
+            if id == "echo" {
+                self.event(Event::Text(id, text, false));
+            }
+        } else {
+            if self
+                .tx
+                .as_ref()
+                .is_none_or(|t| t.try_send(Out::Message(id, text, media)).is_err())
+            {
+                self.status = "Unable to queue".into();
+                return false;
+            }
+            self.status = "Sending…".into();
+        }
+        self.chats[self.sel].attachment = None;
+        self.scroll = 0;
+        true
+    }
+}
+fn main() {
+    ui::run()
+}
+#[test]
+fn routing() {
+    let mut a = App::default();
+    a.preview();
+    assert!(!a.submit("  ".into()));
+    assert!(a.submit("hello".into()));
+    assert_eq!(
+        a.chats[0].lines.last().unwrap(),
+        &("hello".to_owned(), false, None)
+    );
+    a.event(Event::Text("notes".into(), "new".into(), false));
+    assert_eq!(a.chats[1].unread, 1);
+    a.event(Event::Stopped("offline".into()));
+    assert!(!a.submit("no".into()));
+}
+
+#[test]
+fn nickname_survives_contact_sync() {
+    let mut a = App::default();
+    a.preview();
+    a.rename("Friend");
+    a.event(Event::Contact("echo".into(), "Original".into()));
+    assert_eq!(a.display(&a.chats[0]), "Friend");
+    a.rename("");
+    assert_eq!(a.display(&a.chats[0]), "Original");
+}
+mod clipboard;
+
+#[test]
+fn timer_only_affects_new_messages() {
+    let mut app = App::default();
+    app.preview();
+    let before = app.chats[0].lines.len();
+    app.set_timer(5);
+    app.submit("expires".into());
+    app.set_timer(0);
+    app.submit("stays".into());
+    let now = Instant::now();
+    assert!(app.expire(now + Duration::from_secs(6), false));
+    assert_eq!(app.chats[0].lines.len(), before + 3);
+    app.expire(now + Duration::from_secs(8), true);
+    assert!(!app.expire(now + Duration::from_secs(12), true));
+    assert!(app.expire(now + Duration::from_secs(13), true));
+    assert_eq!(app.chats[0].lines.len(), before + 2);
+    assert!(!app.chats[0].lines.iter().any(|v| v.0 == "expires"));
+}
