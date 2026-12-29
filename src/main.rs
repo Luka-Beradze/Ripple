@@ -1,5 +1,6 @@
 #![windows_subsystem = "windows"]
 
+mod history;
 mod media;
 mod names;
 mod setup;
@@ -14,6 +15,7 @@ struct Attachment {
 }
 #[derive(Clone, Debug, PartialEq, Default)]
 struct Meta {
+    transient: bool,
     stamp: u64,
     images: Vec<media::Preview>,
     files: Vec<Attachment>,
@@ -64,6 +66,7 @@ struct Expiry {
 }
 #[derive(Default)]
 struct Chat {
+    dirty: bool,
     id: String,
     name: String,
     lines: Vec<Line>,
@@ -73,6 +76,9 @@ struct Chat {
     unread: usize,
 }
 struct App {
+    history: Option<history::Store>,
+    history_error: Option<&'static str>,
+    blocked: std::collections::HashSet<std::path::PathBuf>,
     chats: Vec<Chat>,
     serial: u64,
     emoji: bool,
@@ -99,6 +105,9 @@ struct App {
 impl Default for App {
     fn default() -> Self {
         Self {
+            history: None,
+            history_error: None,
+            blocked: Default::default(),
             chats: vec![],
             serial: 0,
             emoji: false,
@@ -338,6 +347,7 @@ impl App {
             }
             Event::Ready(me) => {
                 self.me = me;
+                self.start_history();
                 match names::load(&self.me) {
                     Ok(map) => self.names = map,
                     Err(_) => self.names_ok = false,
@@ -371,6 +381,9 @@ impl App {
             }
             Event::Timer(id, seconds) => {
                 let i = self.index(&id);
+                if !self.chats[i].lines.is_empty() && self.chats[i].timer != Some(seconds) {
+                    self.chats[i].dirty = true;
+                }
                 self.chats[i].timer = Some(seconds);
             }
             Event::Text(id, body, mine) => {
@@ -382,12 +395,14 @@ impl App {
                 if stamp > 0
                     && let Some(c) = self.chats.iter_mut().find(|c| c.id == id)
                 {
+                    c.dirty = true;
                     c.lines
                         .retain(|line| line.1 != mine || line.3.stamp != stamp);
                 }
             }
             Event::Preview(id, stamp, file, image) => {
                 if let Some(line) = self.chats.iter_mut().find(|c| c.id == id).and_then(|c| {
+                    c.dirty = true;
                     c.lines
                         .iter_mut()
                         .find(|l| l.3.stamp == stamp && l.3.files.iter().any(|f| f.id == file))
@@ -417,6 +432,14 @@ impl App {
                 self.serial += 1;
                 let i = self.index(&id);
                 let c = &mut self.chats[i];
+                if meta.stamp != 0
+                    && c.lines
+                        .iter()
+                        .any(|l| l.1 == mine && l.3.stamp == meta.stamp)
+                {
+                    return;
+                }
+                c.dirty = true;
                 if c.lines.len() >= 200 {
                     c.lines.remove(0);
                 }
@@ -439,7 +462,10 @@ impl App {
                     "Send unconfirmed".to_owned(),
                     true,
                     None,
-                    Meta::default(),
+                    Meta {
+                        transient: true,
+                        ..Default::default()
+                    },
                     self.serial,
                 ));
                 self.status = "Send unconfirmed".into();

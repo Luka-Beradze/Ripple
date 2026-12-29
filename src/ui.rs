@@ -926,6 +926,8 @@ unsafe fn bubble_menu(hwnd: HWND, x: i32, y: i32) {
             .into();
         } else {
             c.lines.retain(|l| l.4 != key);
+            c.dirty = true;
+            a.flush_history();
             a.scroll = 0;
             a.status = "Removed locally".into();
         }
@@ -1198,7 +1200,14 @@ unsafe fn paint(dc: HDC, a: &App, w: i32, h: i32) {
         if a.demo {
             button(dc, rect(16, h - 60, 224, 42), "Connect Signal Login", true);
         } else {
-            label(dc, rect(19, h - 60, 220, 42), &a.status, 15, color(6), 0);
+            label(
+                dc,
+                rect(19, h - 60, 220, 42),
+                a.history_error.unwrap_or(&a.status),
+                15,
+                color(6),
+                0,
+            );
         }
     } else if let Some(q) = &a.qr {
         let n = q.width() as i32;
@@ -1413,6 +1422,9 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: usize, lp: isize) -> is
                     }
                     dirty = true;
                 }
+                if dirty {
+                    a.flush_history();
+                }
                 (dirty, before != active(a))
             });
             let opened = STATE.with_borrow_mut(|a| {
@@ -1550,6 +1562,12 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: usize, lp: isize) -> is
             InvalidateRect(hwnd, null(), 0);
         }
         WM_DESTROY => {
+            STATE.with_borrow_mut(|a| {
+                while let Some(ev) = a.rx.as_ref().and_then(|rx| rx.try_recv().ok()) {
+                    a.event(ev);
+                }
+                a.flush_history();
+            });
             PostQuitMessage(0);
         }
         _ => return DefWindowProcW(hwnd, msg, wp, lp),
@@ -1563,6 +1581,7 @@ pub fn run() {
         let instance = GetModuleHandleW(null());
         let cls = w!("RippleNativeWindow");
         let wc = WNDCLASSW {
+            hIcon: LoadIconW(instance, 101usize as _),
             lpfnWndProc: Some(proc),
             hInstance: instance,
             lpszClassName: cls,
@@ -1575,7 +1594,7 @@ pub fn run() {
         let hwnd = CreateWindowExW(
             0,
             cls,
-            w!("Ripple  •  Signal Login 0.8"),
+            w!("Ripple  •  Signal Login 0.9"),
             WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
@@ -1628,6 +1647,7 @@ pub fn run() {
         #[cfg(test)]
         if TEST_UI.with(|flag| flag.get()) {
             assert!(!edit.is_null());
+            assert!(!wc.hIcon.is_null());
             let mut area = RECT::default();
             GetClientRect(hwnd, &mut area);
             let click = |x: i32, y: i32| {

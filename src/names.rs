@@ -7,7 +7,7 @@ use std::{
     ptr::{null, null_mut},
 };
 use windows_sys::Win32::{Foundation::LocalFree, Security::Cryptography::*};
-fn crypt(input: &mut [u8], protect: bool) -> R<Vec<u8>> {
+pub(crate) fn crypt(input: &mut [u8], protect: bool) -> R<Vec<u8>> {
     let blob = CRYPT_INTEGER_BLOB {
         cbData: input.len() as u32,
         pbData: input.as_mut_ptr(),

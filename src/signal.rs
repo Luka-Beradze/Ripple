@@ -103,7 +103,8 @@ fn incoming(v: &Value) -> Option<Event> {
         ..Default::default()
     };
     let mut body = msg["message"].as_str().unwrap_or_default().to_string();
-    if msg["viewOnce"] == true {
+    if msg["viewOnce"] == true || msg["isViewOnce"] == true {
+        meta.transient = true;
         body = "View once • open on phone".into();
     } else if let Some(files) = msg["attachments"].as_array().filter(|a| !a.is_empty()) {
         for file in files {
