@@ -1,4 +1,4 @@
-# Ripple Login 0.8.0
+# Ripple Login 0.9.0
 
 A separate, experimental Windows x64 edition for Signal accounts created without a phone number. It keeps the Rust desktop interface and uses signal-cli 0.14.11 for the Signal connection. It does not change your original Ripple installation, your phone number or your Signal account settings.
 
@@ -10,9 +10,17 @@ Use **Ctrl+F** to filter conversations by name, nickname, ID or loaded message t
 
 Go to **Settings → Appearance** to pick Night, Day, Forest or Plum, change individual colors or reset defaults. Zoom ranges from 80% to 150% and adapts to available window space. Use Ctrl+plus, Ctrl+minus or Ctrl+0. Appearance preferences are saved on this PC.
 
-## Upgrade from 0.3 through 0.7
+## Local history and Windows icon
 
-Close the previous window. Run Ripple-0.8.0.exe directly or extract the ZIP and run ripple-login.exe and choose Connect Signal Login. Both releases use the same account and runtime folder. Leave that folder in place. Old sessions did not save a chat history, so closing the old app clears its visible messages. If a QR appears unexpectedly, check your linked devices before creating another link.
+Ripple restores conversations automatically after connecting to the same Signal account. It saves confirmed outgoing and incoming messages from version 0.9 onward within the existing 200-message window per chat, with up to 12 recent thumbnails per conversation. Saving an original still depends on the backend attachment cache. Disappearing messages, view-once content, unconfirmed sends, drafts and demo chats are excluded. Deleting a message updates the local history.
+
+History files in %LOCALAPPDATA%\RippleLogin\history-v1 use Windows DPAPI under the current Windows user and are separated by Signal account. They remain on disk after unlinking. Close Ripple before removing this folder if you want to erase all saved Ripple history on this PC. Only one Ripple instance can write an account's history at a time. A history warning in the sidebar means changes may not be saved. Files that cannot be decrypted are left untouched.
+
+The Ripple icon is built into the Windows executable and window. If an older pinned shortcut still points to the previous executable, pin the new version.
+
+## Upgrade from 0.3 through 0.8
+
+Close the previous window. Run Ripple-0.9.0.exe directly or extract the ZIP and run ripple-login.exe and choose Connect Signal Login. Both releases use the same account and runtime folder. Leave that folder in place. Old sessions did not save a chat history, so closing the old app clears its visible messages. If a QR appears unexpectedly, check your linked devices before creating another link.
 
 ## Right-click a message
 
@@ -20,7 +28,7 @@ Close the previous window. Run Ripple-0.8.0.exe directly or extract the ZIP and 
 - **Delete for everyone** appears on your own confirmed messages sent within 24 hours. Confirm to request deletion through Signal. Removal is best effort. Recipients may retain copies or quotes.
 - **Save as** appears for each available image or video. Pick a new filename. Existing files are never overwritten. View-once media is excluded.
 
-The backend now automatically downloads incoming attachments into its local account storage, which can consume bandwidth and disk space. Save as creates a separate copy. Local deletion and message expiration do not clean up cached files or saved copies. Older versions skipped incoming attachments, so earlier files may need to be sent again. Only messages received during this run appear here.
+The backend now automatically downloads incoming attachments into its local account storage, which can consume bandwidth and disk space. Save as creates a separate copy. Local deletion and message expiration do not clean up cached files or saved copies. Older versions skipped incoming attachments, so earlier files may need to be sent again.
 
 ## Composer and disappearing messages
 
@@ -32,7 +40,7 @@ New messages with a known timer disappear from the local view. Outgoing timers s
 
 ## Controls
 
-- Image opens a file picker for PNG, JPEG, WebP and GIF. Choose one file up to 16 MiB. The filename appears above the message field. Add a caption if desired, then click Send. Click × to remove it. The original file contents including any embedded metadata are sent. New sent and received JPEG, PNG and GIF messages show inline thumbnails up to 320 × 224. GIFs show one frame. WebP support depends on the Windows decoder. Videos and unsupported formats still use Save as. Only the first eight supported images per message are requested. View-once content stays hidden. Previous sessions are not reloaded.
+- Image opens a file picker for PNG, JPEG, WebP and GIF. Choose one file up to 16 MiB. The filename appears above the message field. Add a caption if desired, then click Send. Click × to remove it. The original file contents including any embedded metadata are sent. New sent and received JPEG, PNG and GIF messages show inline thumbnails up to 320 × 224. GIFs show one frame. WebP support depends on the Windows decoder. Videos and unsupported formats still use Save as. Only the first eight supported images per message are requested. View-once content stays hidden.
 - Tenor opens the Tenor website after confirmation. Save a GIF and use Image to attach it. Alternatively paste a direct https://media.tenor.com/.../file.gif URL into the message field, then press Enter. A regular Tenor page link is different from the GIF address. The download happens on Send and goes directly to Tenor. Google discontinued third-party Tenor API access. There is no embedded search.
 - Emoji opens a picker. Click an emoji to insert it or use Windows key + period. Dismiss the picker by clicking outside it.
 - Choose a conversation and click Settings. Save a nickname for this computer or clear it and save to revert. Nicknames use Windows DPAPI and are scoped to this account. The offline demo keeps them in memory only.
@@ -47,7 +55,7 @@ New messages with a known timer disappear from the local view. Outgoing timers s
 
 ## Troubleshooting
 
-- Make sure the window title says Signal Login 0.3. The older Native build still requires a numbered account. A QR code from the old build cannot be reused.
+- Make sure the window title says Signal Login 0.9. The older Native build still requires a numbered account. A QR code from the old build cannot be reused.
 - A download failure or rate limit happens before pairing. Check access to GitHub and retry. A checksum failure stops installation.
 - For a timeout, reconnect and scan a fresh code. If a link may have succeeded, check Linked devices on your phone first. Keep only one Ripple Login window open.
 - Share only the error text if reporting an issue. Never share the QR, account folder or recovery key.
@@ -56,13 +64,13 @@ New messages with a known timer disappear from the local view. Outgoing timers s
 
 The first-run packages and account data live under %LOCALAPPDATA%\RippleLogin. The account directory is managed by signal-cli and contains sensitive local data. This edition does not use the previous prototype's SQLCipher database. Unlink on the phone to revoke future access. Unlinking does not erase local files. The app does not automatically update the bundled runtime or backend.
 
-Direct text and outgoing images or GIFs. No group UI, calls, manual lookup, history browser or safety-number verification. The client can receive events it does not display. Remote deletion events are matched by conversation, sender and timestamp. Avoid sensitive conversations in this prototype.
+Direct text and outgoing images or GIFs. No group UI, calls, full history import or safety-number verification. The client can receive events it does not display. Remote deletion events are matched by conversation, sender and timestamp. Avoid sensitive conversations in this prototype.
 
 Local tests simulate pairing with a null number, reconnecting by ACI, filtering QR capabilities, UI interaction, release metadata and checksums. The new media and sync requests have been tested locally with synthetic data. Live delivery is unverified.
 
 ## Build
 
-Use Rust stable for Windows MSVC and Visual Studio C++ build tools. Run cargo test --release --locked and cargo build --release --locked. The resulting executable is under target/release. The network bridge uses JSON-RPC over local process pipes. No listening port is opened.
+Use Rust stable for Windows MSVC and Visual Studio C++ build tools with the Windows SDK resource compiler (rc.exe). Run cargo test --release --locked and cargo build --release --locked. The resulting executable is under target/release. The network bridge uses JSON-RPC over local process pipes. No listening port is opened.
 
 Upstream projects
 - https://github.com/AsamK/signal-cli/releases/tag/v0.14.11
